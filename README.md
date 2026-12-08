@@ -9,7 +9,7 @@ Google's official Antigravity Remote Control routes browser traffic through `ant
 **Antigravity WebUI** runs Google's unmodified official `language_server --standalone` binary directly on your machine and exposes its built-in official WebUI over a direct local/LAN HTTP + WebSocket reverse proxy:
 
 * **100% Official Unmodified Core & UI**: Downloads the official `language_server` binary directly from Google's public release bucket (`storage.googleapis.com/antigravity-public/...`). Zero JS/CSS/RPC/WebSocket patching — only swaps the placeholder 🎁 `<link rel="icon">` tag in HTML SPA routes for Google's official Antigravity favicon and Web App Manifest.
-* **Direct Local / LAN Access (Zero Cloud Relay)**: No round-trips through US relay servers; connect directly to `http://127.0.0.1:20307` or your LAN IP.
+* **Direct Local / LAN Access (Zero Cloud Relay)**: No round-trips through US relay servers; connect directly to `http://127.0.0.1:3103` or your LAN IP.
 * **Zero External Go Dependencies**: Built entirely with the Go standard library (`net/http/httputil`, `embed`, `crypto/*`).
 * **Version-Pinned by Default, Update on Demand**: Keeps your downloaded `language_server` version stable until you explicitly choose to check or pull updates.
 * **Standalone**: Does not depend on `agy` CLI or a desktop Electron environment.
@@ -59,7 +59,7 @@ Running without arguments opens a 3-option interactive menu:
   Antigravity WebUI Launcher
 ========================================
   Local version : 2.37.0
-  Listen target : http://0.0.0.0:20307
+  Listen target : http://0.0.0.0:3103
   Service state : Stopped
 ----------------------------------------
   1) Start service (Foreground / Background)
@@ -80,7 +80,7 @@ Skip the interactive menu with subcommands:
 | :--- | :--- |
 | `agy-web` (or `./start.sh`) | Open the interactive launcher menu |
 | `agy-web fg` | Start the service directly in the foreground (`Ctrl+C` to stop) |
-| `agy-web bg` | Start the service in the background and wait until port `20307` responds |
+| `agy-web bg` | Start the service in the background and wait until port `3103` responds |
 | `agy-web status` | Show local `language_server` version, listen target, PID, and log path |
 | `agy-web stop` | Gracefully stop the background proxy and its `language_server` child process |
 | `agy-web check` | Check Google's official release feed without downloading |
@@ -94,10 +94,10 @@ You can pass flags after `fg` / `bg` (e.g., `agy-web bg --port 9000`) or configu
 
 | Environment Variable | CLI Flag | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `PORT` | `--port` | `20307` | Local HTTP port to listen on |
+| `PORT` | `--port` | `3103` | Local HTTP port to listen on |
 | `HOST` | `--bind` | `0.0.0.0` | Bind address(es): single IP, comma-separated list, `127.0.0.1` (localhost-only), or `tailscale` (auto-binds `127.0.0.1` + detected Tailscale interface without exposing LAN) |
 | `AGY_WEBUI_PASSWORD` | `--password` | *(empty)* | Optional HTTP Basic Auth password (recommended if exposing on LAN) |
-| `BASE_PATH` | `--base-path` | *(empty)* | URL path prefix when the WebUI is served behind a reverse proxy on a sub-path (e.g. code-server's `/proxy/20307`). Rewrites HTML/CSS/headers and patches the two base-path helpers in the main bundle; empty = served at the site root, unmodified |
+| `BASE_PATH` | `--base-path` | *(empty)* | URL path prefix when the WebUI is served behind a reverse proxy on a sub-path (e.g. code-server's `/proxy/3103`). Rewrites HTML/CSS/headers and patches the two base-path helpers in the main bundle; empty = served at the site root, unmodified |
 | `AGY_APP_DATA_DIR` | `--app-data-dir` | `antigravity` | Data directory name under `~/.gemini/` (`antigravity` by default) |
 | `LS_BIN` | `--ls-bin` | `./bin/language_server` | Path to the official `language_server` binary |
 | `IDE_VERSION` | `--ide-version` | *(from `bin/version.txt`)* | Version string reported to `language_server` |
@@ -122,11 +122,11 @@ go build -o antigravity-webui .
 
 ## First-Time Google Sign-In
 
-Start the service (`agy-web fg` or `agy-web bg`) and open the WebUI in your browser (`http://127.0.0.1:20307` locally, or `http://<host-or-tailscale-ip>:20307` remotely). Click **Continue with Google** (or open **Settings → Sign in**).
+Start the service (`agy-web fg` or `agy-web bg`) and open the WebUI in your browser (`http://127.0.0.1:3103` locally, or `http://<host-or-tailscale-ip>:3103` remotely). Click **Continue with Google** (or open **Settings → Sign in**).
 
 > **Note:** Google's official `language_server` attempts to open the system browser on the host via `xdg-open` rather than popping a browser tab via JS. On headless Linux machines, our built-in `xdg-open` shim captures the OAuth URL, prints it in the logs (`.runtime/webui.log`), and appends it to `.runtime/oauth-url.txt`.
 
-### Option A: Same-Device / Local Browser (`http://127.0.0.1:20307`)
+### Option A: Same-Device / Local Browser (`http://127.0.0.1:3103`)
 
 1. Click **Continue with Google**.
 2. Click **Copy sign-in link** below the spinner (or grab the latest URL from `.runtime/oauth-url.txt`).
@@ -152,7 +152,7 @@ Credentials are stored natively by Google's `language_server` at `~/.gemini/jets
 
 ```text
 Browser (Phone / Laptop / LAN)
-  │  HTTP / WebSocket (http://<host>:20307)
+  │  HTTP / WebSocket (http://<host>:3103)
   ▼
 antigravity-webui (Go stdlib reverse proxy)
   ├─ Serves official embedded Antigravity favicon & manifest.webmanifest

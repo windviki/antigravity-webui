@@ -1421,7 +1421,7 @@ func main() {
 	}
 
 	defaultLS := envOr("LS_BIN", filepath.Join(baseDir, "bin", "language_server"))
-	port := flag.Int("port", envIntOr("PORT", 20307), "Local HTTP port to listen on")
+	port := flag.Int("port", envIntOr("PORT", 3103), "Local HTTP port to listen on")
 	bind := flag.String("bind", envOr("HOST", "0.0.0.0"), "Bind address(es): IP, comma-separated list, or 'tailscale' (127.0.0.1 + Tailscale interface)")
 	lsBin := flag.String("ls-bin", defaultLS, "Path to official Antigravity language_server binary")
 	appDataDir := flag.String("app-data-dir", envOr("AGY_APP_DATA_DIR", "antigravity"), "Antigravity data directory under ~/.gemini (default: antigravity)")

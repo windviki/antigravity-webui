@@ -34,7 +34,7 @@ load_env_file() {
 load_env_file "$DIR/.env"
 load_env_file "$DIR/.runtime/.env"
 
-export PORT="${PORT:-20307}"
+export PORT="${PORT:-3103}"
 export HOST="${HOST:-0.0.0.0}"
 
 format_listen_target() {
