@@ -335,15 +335,23 @@ func injectMainWebUIHTML(html []byte) []byte {
 // attributes and the boot shim that keeps runtime-built URLs under the base,
 // plus the sidecar iframe shim before </head>.
 func injectMainWebUIHTMLAt(html []byte, base string) []byte {
+	return injectMainWebUIHTMLWith(html, base, "")
+}
+
+// injectMainWebUIHTMLWith is injectMainWebUIHTMLAt with one more script for
+// the document's head (the shim of the CLI conversation mirror, if enabled).
+func injectMainWebUIHTMLWith(html []byte, base string, extraHead string) []byte {
 	out := injectOfficialIconsHTMLAt(html, base)
 	if base != "" {
 		out = prefixRootAbsoluteAttrs(out, base, nil)
 	}
-	out = insertBeforeFirst(out, []byte("</head>"), []byte(mainSidecarIframeShimAt(base)))
 	if base != "" {
 		out = insertAfterFirst(out, headOpenTagRe, []byte(basePathBootScript(base)))
 	}
-	return out
+	if extraHead != "" {
+		out = insertBeforeFirst(out, []byte("</head>"), []byte(extraHead))
+	}
+	return insertBeforeFirst(out, []byte("</head>"), []byte(mainSidecarIframeShimAt(base)))
 }
 
 // insertBeforeFirst inserts snippet before the first case-insensitive
@@ -595,8 +603,8 @@ func (r *sidecarPortRegistry) updateFromPayload(payload []byte) {
 	r.mu.Unlock()
 }
 
-func (r *sidecarPortRegistry) openSubscribeStream(ctx context.Context) (*http.Response, error) {
-	endpoint := strings.TrimRight(r.target.String(), "/") + "/exa.language_server_pb.LanguageServerService/SubscribeToSidecars"
+func (r *sidecarPortRegistry) openSubscribeStream(ctx context.Context, procedure string) (*http.Response, error) {
+	endpoint := strings.TrimRight(r.target.String(), "/") + "/exa.language_server_pb.LanguageServerService/" + procedure
 	// Connect streaming envelope: 1-byte flags (0 = uncompressed) + 4-byte big-endian length + "{}"
 	var env [7]byte
 	env[0] = 0
@@ -646,7 +654,7 @@ func (r *sidecarPortRegistry) Start(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		resp, err := r.openSubscribeStream(ctx)
+		resp, err := r.openSubscribeStream(ctx, "SubscribeToSidecars")
 		if err == nil {
 			for {
 				flags, payload, frameErr := readConnectFrame(resp.Body)
@@ -680,7 +688,7 @@ func (r *sidecarPortRegistry) refreshOnce(ctx context.Context) {
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	resp, err := r.openSubscribeStream(reqCtx)
+	resp, err := r.openSubscribeStream(reqCtx, "SubscribeToSidecars")
 	if err != nil {
 		return
 	}
@@ -794,15 +802,31 @@ func warnBundleOnce(key, format string, args ...any) {
 
 // patchWebUIBundle applies the base-path patches to a JavaScript response.
 func patchWebUIBundle(js []byte) []byte {
+	return patchWebUIBundleWith(js, false)
+}
+
+// patchWebUIBundleWith is patchWebUIBundle plus, when cliConversations is set,
+// the patch that lets the sidebar list the CLI's conversations.
+func patchWebUIBundleWith(js []byte, cliConversations bool) []byte {
 	s := string(js)
 	if !strings.Contains(s, mainBundleMarker) {
 		return js
 	}
+	out := patchBasePathHelpers(s)
+	if cliConversations {
+		out = string(patchCLISummariesVisible([]byte(out)))
+	}
+	return []byte(out)
+}
+
+// patchBasePathHelpers rewrites the WebUI bundle's two base-path helpers; see
+// basepathHelperRe.
+func patchBasePathHelpers(s string) string {
 	if len(basepathHelperRe.FindAllString(s, -1)) != 1 {
 		warnBundleOnce("basepath-helper", "the WebUI bundle's base-path helper was not recognised, so the router "+
 			"does not know the base path and will most likely fail to render its routes; update basepathHelperRe "+
 			"in this proxy for the current bundle")
-		return js
+		return s
 	}
 	out := basepathHelperRe.ReplaceAllStringFunc(s, func(match string) string {
 		sub := basepathHelperRe.FindStringSubmatch(match)
@@ -823,7 +847,7 @@ func patchWebUIBundle(js []byte) []byte {
 		warnBundleOnce("ls-base-url", "found several candidates for the WebUI bundle's RPC base URL helper, none were "+
 			"patched; RPC calls rely on the runtime shim alone; update lsBaseURLRe in this proxy for the current bundle")
 	}
-	return []byte(out)
+	return out
 }
 
 // cssURLRe matches the head of a root-absolute url() reference, quoted or not.
@@ -891,6 +915,27 @@ func buildProxyHandlerWithSidecars(target *url.URL, csrfToken string, sidecarAll
 // buildProxyHandlerAt serves the WebUI under base ("" = site root, no URL
 // rewriting) and lets the same-origin sidecar proxy share that prefix.
 func buildProxyHandlerAt(target *url.URL, csrfToken string, sidecarAllowed sidecarAllowFunc, base string) http.Handler {
+	return buildProxyHandlerWithOptions(target, csrfToken, sidecarAllowed, proxyOptions{base: base})
+}
+
+// proxyOptions is what buildProxyHandler adds on top of the passthrough.
+type proxyOptions struct {
+	base             string // URL path prefix the WebUI is served under ("" = site root)
+	cliConversations bool   // mirror the CLI's conversations: bundle patch, shim, endpoints
+	generation       string // identifies one run of language_server in the shim
+	onActivity       func(input, draft bool)
+}
+
+// extraHead is the script to add to every WebUI document.
+func (o proxyOptions) extraHead() string {
+	if !o.cliConversations {
+		return ""
+	}
+	return cliConversationsShim(o.generation)
+}
+
+func buildProxyHandlerWithOptions(target *url.URL, csrfToken string, sidecarAllowed sidecarAllowFunc, opt proxyOptions) http.Handler {
+	base := opt.base
 	// Pure reverse proxy: HTTP/1.1 + WebSocket passthrough + zero-buffer streaming.
 	// Replaces the 🎁 placeholder favicon tag and injects a minimal same-origin iframe
 	// shim in HTML SPA documents so UI sidecars (e.g. Swarm) also work over remote/Tailscale access.
@@ -926,7 +971,7 @@ func buildProxyHandlerAt(target *url.URL, csrfToken string, sidecarAllowed sidec
 			req.Header.Del("Accept-Encoding")
 			req.Header.Del("If-None-Match")
 			req.Header.Del("If-Modified-Since")
-		} else if base != "" && isTextAssetPath(req.URL.Path) {
+		} else if (base != "" || opt.cliConversations) && isTextAssetPath(req.URL.Path) {
 			// Scripts and stylesheets are rewritten below, so they must arrive as
 			// plain bytes; validators are kept so cached copies still revalidate.
 			req.Header.Del("Accept-Encoding")
@@ -942,16 +987,21 @@ func buildProxyHandlerAt(target *url.URL, csrfToken string, sidecarAllowed sidec
 			if resp.Request.Method == http.MethodGet && resp.StatusCode == http.StatusOK {
 				contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 				isScript := base != "" && strings.Contains(contentType, "javascript")
+				if !isScript && opt.cliConversations && strings.Contains(contentType, "javascript") {
+					isScript = true // the CLI patch needs the plain bytes as well
+				}
 				if resp.Header.Get("Content-Encoding") == "" {
 					var err error
 					switch {
 					case strings.Contains(contentType, "text/html"):
 						err = rewriteResponseBody(resp, func(body []byte) []byte {
-							return injectMainWebUIHTMLAt(body, base)
+							return injectMainWebUIHTMLWith(body, base, opt.extraHead())
 						})
 						resp.Header.Del("ETag")
 					case isScript:
-						err = rewriteResponseBody(resp, patchWebUIBundle)
+						err = rewriteResponseBody(resp, func(js []byte) []byte {
+							return patchWebUIBundleWith(js, opt.cliConversations)
+						})
 					case base != "" && strings.Contains(contentType, "text/css"):
 						err = rewriteResponseBody(resp, func(body []byte) []byte {
 							return rewriteCSSURLs(body, base)
@@ -1082,6 +1132,9 @@ func buildProxyHandlerAt(target *url.URL, csrfToken string, sidecarAllowed sidec
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if opt.cliConversations && serveProxyEndpoints(w, r, opt.generation, opt.onActivity) {
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, sidecarProxyPrefix) {
 			serveSidecarProxy(w, r)
 			return
@@ -1109,6 +1162,28 @@ func envIntOr(key string, fallback int) int {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 65535 {
 			return n
+		}
+	}
+	return fallback
+}
+
+func envBoolOr(key string, fallback bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	}
+	return fallback
+}
+
+func envDurationOr(key string, fallback time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Second // a plain number is seconds
+		}
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
 		}
 	}
 	return fallback
@@ -1411,6 +1486,14 @@ func resolveBindHosts(spec string, detectTS func() []string) []string {
 	return hosts
 }
 
+// serveConfig is what every run of language_server has in common.
+type serveConfig struct {
+	lsBin, lsLogPath, shimDir, appDataDir, bind, password string
+	lsArgs                                                []string // command line without the CSRF token, which is new for every run
+	port                                                  int
+	base                                                  string
+}
+
 func main() {
 	exePath, _ := os.Executable()
 	baseDir := filepath.Dir(exePath)
@@ -1425,6 +1508,8 @@ func main() {
 	bind := flag.String("bind", envOr("HOST", "0.0.0.0"), "Bind address(es): IP, comma-separated list, or 'tailscale' (127.0.0.1 + Tailscale interface)")
 	lsBin := flag.String("ls-bin", defaultLS, "Path to official Antigravity language_server binary")
 	appDataDir := flag.String("app-data-dir", envOr("AGY_APP_DATA_DIR", "antigravity"), "Antigravity data directory under ~/.gemini (default: antigravity)")
+	cliConversations := flag.Bool("cli-conversations", envBoolOr("AGY_CLI_CONVERSATIONS", false), "List and open the conversations of an installed Antigravity CLI in the WebUI, by mirroring them into the WebUI's data directory")
+	cliSyncInterval := flag.Duration("cli-sync-interval", envDurationOr("AGY_CLI_SYNC_INTERVAL", 60*time.Second), "How often the CLI's conversations are mirrored (with --cli-conversations)")
 	ideVersion := flag.String("ide-version", envOr("IDE_VERSION", ""), "IDE version reported to language_server")
 	password := flag.String("password", envOr("AGY_WEBUI_PASSWORD", ""), "Optional HTTP Basic Auth password")
 	basePath := flag.String("base-path", envOr("BASE_PATH", ""), "URL path prefix when served behind a reverse proxy on a sub-path (e.g. /proxy/3103); empty = site root")
@@ -1455,8 +1540,7 @@ func main() {
 		log.Fatalf("create browser shim: %v", err)
 	}
 
-	csrfToken := newUUIDv4()
-	args := []string{
+	lsArgs := []string{
 		"--standalone",
 		"--override_ide_name", "antigravity",
 		"--subclient_type", "hub",
@@ -1468,14 +1552,68 @@ func main() {
 		"--cloud_code_endpoint", envOr("AGY_CLOUD_CODE_ENDPOINT", defaultCloudCodeEndpoint),
 		"--enable_sidecars",
 		"--disable_telemetry",
-		"--csrf_token", csrfToken,
+	}
+	cfg := serveConfig{
+		lsBin: absLS, lsLogPath: filepath.Join(runtimeDir, "language_server.log"), shimDir: shimDir, appDataDir: *appDataDir,
+		bind: *bind, password: *password, lsArgs: lsArgs, port: *port, base: base,
+	}
+
+	var mirrorOpt *cliMirrorOptions
+	if *cliConversations {
+		opt, err := cliMirrorOptionsFor(*cliSyncInterval, *appDataDir, runtimeDir)
+		if err != nil {
+			log.Fatalf("cli-conversations: %v", err)
+		}
+		mirrorOpt = &opt
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	go watchOAuthURLFile(ctx, oauthURLFile)
 
-	cmd := exec.Command(absLS, args...)
-	cmd.Dir = filepath.Dir(absLS)
+	// language_server is normally run once.  With the CLI conversations mirrored
+	// it is run again whenever the mirror replaced a copy the WebUI had loaded.
+	// Pages tell one run from the next by generation, which must not repeat
+	// while a page opened under an earlier proxy process can still be around.
+	boot := time.Now().UnixNano()
+	for run := 1; ; run++ {
+		restart, err := serve(ctx, cfg, fmt.Sprintf("%d-%d", boot, run), mirrorOpt)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if !restart {
+			return
+		}
+		log.Printf("[cli-mirror] Restarting language_server so that the WebUI shows the CLI conversations the mirror updated")
+	}
+}
+
+// serve runs language_server once and proxies to it until ctx is done, the
+// child exits, the HTTP server fails, or the mirror asks for a restart.
+func serve(ctx context.Context, cfg serveConfig, generation string, mirrorOpt *cliMirrorOptions) (restart bool, err error) {
+	if mirrorOpt != nil {
+		// Before language_server starts, so that a CLI conversation is there the
+		// first time a page asks for one.  A mirror that cannot run must not take
+		// the WebUI down with it: listing conversations that cannot be opened is
+		// worse than not listing them, so this run goes ahead without them.
+		report, err := runMirror(ctx, *mirrorOpt, nil)
+		switch {
+		case ctx.Err() != nil:
+			return false, nil
+		case err != nil:
+			log.Printf("[cli-mirror] WARN: %v; the CLI's conversations are left out until this works", err)
+			mirrorOpt = nil
+		default:
+			logMirrorReport(log.Default(), report)
+		}
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	csrfToken := newUUIDv4()
+	cmd := exec.Command(cfg.lsBin, append(append([]string{}, cfg.lsArgs...), "--csrf_token", csrfToken)...)
+	cmd.Dir = filepath.Dir(cfg.lsBin)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var env []string
 	for _, kv := range os.Environ() {
@@ -1485,28 +1623,33 @@ func main() {
 		}
 		env = append(env, kv)
 	}
-	env = append(env, "PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	env = append(env, "PATH="+cfg.shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cmd.Env = env
 
-	lsLogPath := filepath.Join(runtimeDir, "language_server.log")
-	if logFile, err := os.OpenFile(lsLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
+	logFile, logErr := os.OpenFile(cfg.lsLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if logErr == nil {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
-		defer logFile.Close()
+		defer func() { _ = logFile.Close() }()
 	}
 
-	log.Printf("[antigravity-webui] Launching official language_server (v%s, app_data_dir=%s)...", ver, *appDataDir)
+	log.Printf("[antigravity-webui] Launching official language_server (v%s, app_data_dir=%s)...", readVersionFile(cfg.lsBin), cfg.appDataDir)
 	if err := cmd.Start(); err != nil {
-		log.Fatalf("failed to start language_server: %v", err)
+		return false, fmt.Errorf("failed to start language_server: %w", err)
 	}
 	lsPID := cmd.Process.Pid
 
+	var terminated bool
 	terminateLS := func() {
-		if cmd.Process != nil {
-			_ = syscall.Kill(-lsPID, syscall.SIGTERM)
-			time.Sleep(500 * time.Millisecond)
-			_ = syscall.Kill(-lsPID, syscall.SIGKILL)
+		// Once is enough: after the child is reaped its process group id may be
+		// handed to another process.
+		if terminated || cmd.Process == nil {
+			return
 		}
+		terminated = true
+		_ = syscall.Kill(-lsPID, syscall.SIGTERM)
+		time.Sleep(500 * time.Millisecond)
+		_ = syscall.Kill(-lsPID, syscall.SIGKILL)
 	}
 	defer terminateLS()
 
@@ -1515,36 +1658,49 @@ func main() {
 		lsDone <- cmd.Wait()
 	}()
 
-	go watchOAuthURLFile(ctx, oauthURLFile)
-
-	lsPort, err := waitForWebUIPort(ctx, lsPID, lsDone)
+	lsPort, err := waitForWebUIPort(runCtx, lsPID, lsDone)
 	if err != nil {
+		if ctx.Err() != nil { // asked to stop while still starting
+			return false, nil
+		}
 		// log.Fatalf skips the deferred cleanup; without this the child would
 		// outlive the proxy.
 		terminateLS()
-		log.Fatalf("language_server startup failed: %v (see %s)", err, lsLogPath)
+		return false, fmt.Errorf("language_server startup failed: %w (see %s)", err, cfg.lsLogPath)
 	}
 
 	target, err := url.Parse(fmt.Sprintf("https://127.0.0.1:%d", lsPort))
 	if err != nil {
-		terminateLS()
-		log.Fatalf("parse upstream url: %v", err)
+		return false, fmt.Errorf("parse upstream url: %w", err)
 	}
 
 	sidecarReg := newSidecarPortRegistry(target, csrfToken)
-	go sidecarReg.Start(ctx)
+	go sidecarReg.Start(runCtx)
 
-	handler := buildProxyHandlerAt(target, csrfToken, sidecarReg.IsAllowed, base)
+	var mirror *cliMirror
+	if mirrorOpt != nil {
+		mirror = newCLIMirror(*mirrorOpt, sidecarReg, log.Default())
+	}
+	var onActivity func(input, draft bool)
+	if mirror != nil {
+		onActivity = mirror.noteActivity
+	}
+	handler := buildProxyHandlerWithOptions(target, csrfToken, sidecarReg.IsAllowed, proxyOptions{
+		base:             cfg.base,
+		cliConversations: mirror != nil,
+		generation:       generation,
+		onActivity:       onActivity,
+	})
 
-	bindHosts := resolveBindHosts(*bind, detectTailscaleIPv4s)
+	bindHosts := resolveBindHosts(cfg.bind, detectTailscaleIPv4s)
 	srv := &http.Server{
-		Handler:           basicAuthMiddleware(*password, handler),
+		Handler:           basicAuthMiddleware(cfg.password, handler),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
 	listeners := make([]net.Listener, 0, len(bindHosts))
 	listenURLs := make([]string, 0, len(bindHosts))
-	portStr := strconv.Itoa(*port)
+	portStr := strconv.Itoa(cfg.port)
 	for _, h := range bindHosts {
 		addr := net.JoinHostPort(h, portStr)
 		ln, err := net.Listen("tcp", addr)
@@ -1552,8 +1708,7 @@ func main() {
 			for _, openLn := range listeners {
 				_ = openLn.Close()
 			}
-			terminateLS()
-			log.Fatalf("listen %s failed: %v", addr, err)
+			return false, fmt.Errorf("listen %s failed: %w", addr, err)
 		}
 		listeners = append(listeners, ln)
 		listenURLs = append(listenURLs, "http://"+addr)
@@ -1562,10 +1717,10 @@ func main() {
 	log.Printf("[antigravity-webui] Official WebUI ready (pure passthrough, zero patches)")
 	log.Printf("[antigravity-webui] Upstream: %s (pid=%d)", target.String(), lsPID)
 	log.Printf("[antigravity-webui] Listening on %s", strings.Join(listenURLs, ", "))
-	if base != "" {
-		log.Printf("[antigravity-webui] Base path: %s (open the WebUI at <proxy origin>%s/)", base, base)
+	if cfg.base != "" {
+		log.Printf("[antigravity-webui] Base path: %s (open the WebUI at <proxy origin>%s/)", cfg.base, cfg.base)
 	}
-	if *password != "" {
+	if cfg.password != "" {
 		log.Printf("[antigravity-webui] HTTP Basic Auth enabled")
 	}
 
@@ -1577,18 +1732,38 @@ func main() {
 		}()
 	}
 
+	restartRequested := make(chan struct{}, 1)
+	if mirror != nil {
+		go mirror.supervise(runCtx, restartRequested, time.Now())
+	}
+
+	exited := false
 	select {
-	case <-ctx.Done():
-		log.Printf("[antigravity-webui] Shutting down...")
+	case <-runCtx.Done():
+		if ctx.Err() != nil {
+			log.Printf("[antigravity-webui] Shutting down...")
+		}
 	case err := <-lsDone:
+		exited = true
 		log.Printf("[antigravity-webui] language_server exited unexpectedly: %v", err)
 	case err := <-srvErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("[antigravity-webui] HTTP server error: %v", err)
 		}
+	case <-restartRequested:
+		restart = true
 	}
 
+	cancel() // stops the sidecar registry and the mirror's goroutines
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer shutCancel()
 	_ = srv.Shutdown(shutCtx)
+	terminateLS()
+	if !exited {
+		select { // reap the child so the port and the log file are free for the next run
+		case <-lsDone:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return restart, nil
 }

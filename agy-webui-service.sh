@@ -9,12 +9,22 @@
 #   ./agy-webui-service.sh logs           跟踪日志（Ctrl-C 退出）
 #   ./agy-webui-service.sh url            打印访问地址（.env 里配了 EXTERNAL_HOST 才有完整地址）
 #   ./agy-webui-service.sh check          自检实际下发的 HTML/JS（升级官方 language_server 后建议跑）
+#   ./agy-webui-service.sh sync           立即把 agy CLI 的会话镜像一遍（平时 proxy 每分钟自动做）
 #   ./agy-webui-service.sh reseed-token   用 agy CLI 的登录凭据重新播种本 WebUI 的凭据
 #
 # 说明：
 #   这里跑的是 Google 官方 language_server --standalone（Antigravity IDE 自带的
-#   hub WebUI），由本仓库的 Go 代理转发，并不是 agy CLI 会话的前端：它有自己的
-#   数据目录 ~/.gemini/antigravity（CLI 用的是 ~/.gemini/antigravity-cli）。
+#   hub WebUI），由本仓库的 Go 代理转发。它有自己的数据目录 ~/.gemini/antigravity
+#   （CLI 用的是 ~/.gemini/antigravity-cli），所以并不是 agy CLI 会话的前端。
+#
+#   CLI 会话镜像（CLI_CONVERSATIONS=1）：官方 WebUI 只在自己的数据目录里找会话
+#   正文，CLI 的会话在那里一律是“数据不存在”，而且界面会把来自 CLI 的会话挡在
+#   侧边栏之外。开启后 proxy 做三件事：把 CLI 的会话文件做一致性快照复制到
+#   ~/.gemini/antigravity/conversations（只读 CLI 的目录，一分钟一轮）；给官方
+#   bundle 打一个补丁让这些会话出现在侧边栏；在没人使用 WebUI 时重启
+#   language_server，让已经打开过的会话重新读盘（它加载过一次就不再读盘），
+#   页面随后会自动刷新。在 WebUI 里可以接着 CLI 的会话继续聊，但那些轮次只存在
+#   WebUI 的副本里，CLI 看不到；续聊过的那一个副本从此不再跟随 CLI。
 #
 #   登录凭据：standalone 的 language_server 从 ~/.gemini/jetski-standalone-oauth-token
 #   读凭据，格式与 CLI 的 ~/.gemini/antigravity-cli/antigravity-oauth-token 完全相同。
@@ -27,6 +37,8 @@
 #   HOST=127.0.0.1             监听地址（只经反向代理访问时，回环即可）
 #   BASE_PATH=/proxy/3103      浏览器访问时的路径前缀，必须与反向代理的转发路径一致
 #   EXTERNAL_HOST=example.com  反向代理对外的域名，只用来打印访问地址
+#   CLI_CONVERSATIONS=1        在 WebUI 里列出并打开 agy CLI 的会话（见上），0 关闭
+#   CLI_SYNC_INTERVAL=60       镜像 CLI 会话的间隔（秒）
 
 set -u
 
@@ -38,13 +50,17 @@ env_port="${PORT:-}"
 env_host="${HOST:-}"
 env_base="${BASE_PATH:-}"
 env_ext="${EXTERNAL_HOST:-}"
+env_cli="${CLI_CONVERSATIONS:-}"
+env_sync="${CLI_SYNC_INTERVAL:-}"
 if [[ -f .env ]]; then
   while IFS='=' read -r k v; do
     case "$k" in
-      PORT)           env_port="${env_port:-$v}" ;;
-      HOST)           env_host="${env_host:-$v}" ;;
-      BASE_PATH)      env_base="${env_base:-$v}" ;;
-      EXTERNAL_HOST)  env_ext="${env_ext:-$v}" ;;
+      PORT)               env_port="${env_port:-$v}" ;;
+      HOST)               env_host="${env_host:-$v}" ;;
+      BASE_PATH)          env_base="${env_base:-$v}" ;;
+      EXTERNAL_HOST)      env_ext="${env_ext:-$v}" ;;
+      CLI_CONVERSATIONS)  env_cli="${env_cli:-$v}" ;;
+      CLI_SYNC_INTERVAL)  env_sync="${env_sync:-$v}" ;;
     esac
   done < <(sed -E 's/^(export[[:space:]]+)?([A-Za-z_]+)=[[:space:]]*"?([^"]*)"?[[:space:]]*$/\2=\3/' .env)
 fi
@@ -53,6 +69,12 @@ HOST="${env_host:-127.0.0.1}"
 BASE_PATH="${env_base%/}"
 EXTERNAL_HOST="${env_ext%/}"
 case "$PORT" in ''|*[!0-9]*) PORT=3103 ;; esac
+case "$env_cli" in
+  ''|1|true|yes|on|TRUE|YES|ON)   CLI_CONVERSATIONS=1 ;;
+  *)                             CLI_CONVERSATIONS=0 ;;
+esac
+CLI_SYNC_INTERVAL="${env_sync:-60}"
+case "$CLI_SYNC_INTERVAL" in ''|*[!0-9]*) CLI_SYNC_INTERVAL=60 ;; esac
 
 BIN="$SCRIPT_DIR/antigravity-webui"
 LS="$SCRIPT_DIR/bin/language_server"
@@ -64,6 +86,9 @@ LS_LOG="$RUNTIME/language_server.log"
 # CLI 与本 WebUI 的凭据文件（见文件头说明）
 CLI_TOKEN="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
 WEBUI_TOKEN="$HOME/.gemini/jetski-standalone-oauth-token"
+# CLI 会话镜像（见文件头说明）
+CLI_CONVERSATIONS_DIR="$HOME/.gemini/antigravity-cli/conversations"
+MIRROR_SCRIPT="$SCRIPT_DIR/scripts/mirror-cli-conversations.py"
 
 info() { printf '[agy-webui-service] %s\n' "$*"; }
 die()  { info "错误：$*"; exit 1; }
@@ -120,20 +145,32 @@ start() {
       command -v go >/dev/null 2>&1 || die "proxy 二进制缺失且 PATH 里没有 go：$BIN"
       info "编译 antigravity-webui…"
       (cd "$SCRIPT_DIR" && go build -o "$BIN" .) || die "go build 失败"
-    elif [[ "$SCRIPT_DIR/main.go" -nt "$BIN" ]]; then
+    elif [[ -n "$(find "$SCRIPT_DIR" -maxdepth 1 -name '*.go' -newer "$BIN" 2>/dev/null | head -1)" ]]; then
       if command -v go >/dev/null 2>&1; then
-        info "main.go 有更新，重新编译 antigravity-webui…"
+        info "源码有更新，重新编译 antigravity-webui…"
         (cd "$SCRIPT_DIR" && go build -o "$BIN" .) || die "go build 失败"
       else
         # 开机启动等精简环境里 PATH 上可能没有 go：现有二进制仍可用，不必拒绝启动
-        info "提示：main.go 比二进制新，但 PATH 里没有 go，先沿用现有二进制（$BIN）"
+        info "提示：源码比二进制新，但 PATH 里没有 go，先沿用现有二进制（$BIN）"
       fi
     fi
     seed_token
 
-    info "启动 antigravity-webui（端口 $PORT，日志 $LOG_FILE）…"
+    # CLI 会话镜像：没有 agy CLI、或现有二进制还不认识这个参数时，照常启动，只是不带它
     local args=("$BIN" --port "$PORT" --bind "$HOST")
     [[ -n "$BASE_PATH" ]] && args+=(--base-path "$BASE_PATH")
+    if [[ "$CLI_CONVERSATIONS" == 1 ]]; then
+      if [[ ! -d "$CLI_CONVERSATIONS_DIR" ]]; then
+        info "未找到 agy CLI 的会话目录（$CLI_CONVERSATIONS_DIR），不镜像 CLI 会话"
+      elif ! "$BIN" --help 2>&1 | grep -q -- '--cli-conversations'; then
+        info "提示：现有 proxy 二进制不认识 --cli-conversations，重新编译后才会镜像 CLI 会话"
+      elif ! command -v python3 >/dev/null 2>&1; then
+        info "提示：PATH 里没有 python3，镜像 CLI 会话需要它，这次不镜像"
+      else
+        args+=(--cli-conversations --cli-sync-interval "${CLI_SYNC_INTERVAL}s")
+      fi
+    fi
+    info "启动 antigravity-webui（端口 $PORT，日志 $LOG_FILE）…"
     # setsid：自建会话/进程组，父 shell 或启动它的会话被清理时不受影响；nohup 再挡一次
     # SIGHUP。env -u NODE_OPTIONS：免得从 agent 会话（zcode / claude 等）里手工启动时，
     # 把会话注入的 node --require 钩子传给 WebUI 拉起的 node 子进程。
@@ -192,6 +229,20 @@ status() {
   else
     printf '登录凭据        : 无（下次 start 会尝试从 agy CLI 复制；或在 WebUI 里登录）\n'
   fi
+  if [[ "$CLI_CONVERSATIONS" == 1 ]]; then
+    printf 'CLI 会话镜像    : 开（最近一次： %s）\n' "$(grep '\[cli-mirror\]' "$LOG_FILE" 2>/dev/null | tail -1 | sed -E 's/^[0-9/]+ [0-9:]+ //')"
+  else
+    printf 'CLI 会话镜像    : 关\n'
+  fi
+}
+
+# 立即镜像一遍 agy CLI 的会话（proxy 运行时本来每分钟自动做一次；结果要等 hub
+# 重启或页面自动刷新后才在已打开过的会话里出现）
+sync_cli() {
+  [[ -d "$CLI_CONVERSATIONS_DIR" ]] || die "未找到 agy CLI 的会话目录：$CLI_CONVERSATIONS_DIR"
+  [[ -f "$MIRROR_SCRIPT" ]] || die "缺少 $MIRROR_SCRIPT"
+  command -v python3 >/dev/null 2>&1 || die "PATH 里没有 python3"
+  python3 -I "$MIRROR_SCRIPT" --source "$CLI_CONVERSATIONS_DIR" || die "镜像失败"
 }
 
 logs() { tail -n 50 -F "$LOG_FILE"; }
@@ -212,6 +263,12 @@ check() {
     [[ "$js" == *'window.__AGY_BASE_PATH_RE__||'* ]] && info "✓ main.js 基路径钩子补丁生效" || { info "✗ main.js 未打上基路径钩子补丁：官方 bundle 变了，见 $LOG_FILE 里的 WARN"; bad=1; }
     [[ "$js" =~ window\.location\.origin\+\(typeof\ [A-Za-z0-9_\$]+===\"function\"\?[A-Za-z0-9_\$]+\(\)\|\|\"\":\"\"\) ]] \
       && info "✓ main.js RPC 基地址补丁生效" || { info "✗ main.js 未打上 RPC 基地址补丁：官方 bundle 变了，见 $LOG_FILE 里的 WARN"; bad=1; }
+  fi
+  if [[ "$CLI_CONVERSATIONS" == 1 ]]; then
+    [[ "$js" == *'CortexTrajectorySource.CLI||'* ]] \
+      && info "✓ main.js 的 CLI 会话补丁生效" || { info "✗ main.js 未打上 CLI 会话补丁：官方 bundle 变了，见 $LOG_FILE 里的 WARN"; bad=1; }
+    [[ "$html" == *'data-agy-cli-mirror-shim'* ]] \
+      && info "✓ HTML 已注入 CLI 会话 shim" || { info "✗ HTML 缺少 CLI 会话 shim"; bad=1; }
   fi
   [[ "$html" == *'data-agy-base-path-shim'* && "$html" == *'data-agy-sidecar-iframe-shim'* ]] \
     && info "✓ 运行时 shim 已注入" || { info "✗ HTML 缺少运行时 shim"; bad=1; }
@@ -237,5 +294,6 @@ case "${1:-}" in
   url) access_url ;;
   check) check ;;
   reseed-token) seed_token force ;;
-  *) echo "用法: $0 {start|stop|restart|status|logs|url|check|reseed-token}"; exit 1 ;;
+  sync) sync_cli ;;
+  *) echo "用法: $0 {start|stop|restart|status|logs|url|check|sync|reseed-token}"; exit 1 ;;
 esac

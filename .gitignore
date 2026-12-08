@@ -3,3 +3,6 @@ bin/
 .runtime/
 *.log
 .env
+
+# Python bytecode of the scripts in scripts/ (created by tests and manual runs)
+__pycache__/

@@ -8,7 +8,7 @@ Google's official Antigravity Remote Control routes browser traffic through `ant
 
 **Antigravity WebUI** runs Google's unmodified official `language_server --standalone` binary directly on your machine and exposes its built-in official WebUI over a direct local/LAN HTTP + WebSocket reverse proxy:
 
-* **100% Official Unmodified Core & UI**: Downloads the official `language_server` binary directly from Google's public release bucket (`storage.googleapis.com/antigravity-public/...`). Zero JS/CSS/RPC/WebSocket patching when served at the site root — only swaps the placeholder 🎁 `<link rel="icon">` tag in HTML SPA routes for Google's official Antigravity favicon and Web App Manifest. (With `--base-path` set, URLs are additionally relocated under that prefix; see [This Fork](#this-fork).)
+* **100% Official Unmodified Core & UI**: Downloads the official `language_server` binary directly from Google's public release bucket (`storage.googleapis.com/antigravity-public/...`). Zero JS/CSS/RPC/WebSocket patching when served at the site root — only swaps the placeholder 🎁 `<link rel="icon">` tag in HTML SPA routes for Google's official Antigravity favicon and Web App Manifest. (With `--base-path` set, URLs are additionally relocated under that prefix, and with `--cli-conversations` the sidebar also lists the CLI's conversations; see [This Fork](#this-fork).)
 * **Direct Local / LAN Access (Zero Cloud Relay)**: No round-trips through US relay servers; connect directly to `http://127.0.0.1:3103` or your LAN IP.
 * **Zero External Go Dependencies**: Built entirely with the Go standard library (`net/http/httputil`, `embed`, `crypto/*`).
 * **Version-Pinned by Default, Update on Demand**: Keeps your downloaded `language_server` version stable until you explicitly choose to check or pull updates.
@@ -16,9 +16,10 @@ Google's official Antigravity Remote Control routes browser traffic through `ant
 
 ## This Fork
 
-Fork of [AcidGr/antigravity-webui](https://github.com/AcidGr/antigravity-webui) with additions for running behind a path-based reverse proxy:
+Fork of [AcidGr/antigravity-webui](https://github.com/AcidGr/antigravity-webui) with additions for using the WebUI next to an Antigravity CLI and behind a path-based reverse proxy:
 
 * **`--base-path` / `BASE_PATH`** — serve the WebUI under a sub-path such as code-server's `/proxy/<port>/`.
+* **`--cli-conversations` / `CLI_CONVERSATIONS`** — list and open the conversations of an installed Antigravity CLI in the WebUI, by mirroring them into the WebUI's data directory.
 * **Default port `3103`** (upstream: `20307`), so the code-server path is `/proxy/3103/`.
 * **`agy-webui-service.sh`** — a service controller for machines without systemd, plus `.env.example`.
 
@@ -39,7 +40,27 @@ Open `https://<code-server-host>/proxy/3103/`.
 * After `agy-web update`, run `check` again. It fails — and the proxy logs a `WARN` — if Google changed the bundle so that a patch anchor is gone.
 * `start` reuses the login of an installed **Antigravity CLI**: when `~/.gemini/jetski-standalone-oauth-token` (where the standalone `language_server` keeps its credentials) does not exist yet, it is seeded from `~/.gemini/antigravity-cli/antigravity-oauth-token`, which has the same format. The CLI's file is only read; each side refreshes its own copy afterwards.
 
-Note that this is the IDE's **hub** WebUI with its own `language_server` and data directory (`~/.gemini/antigravity`). Conversations of the Antigravity CLI (`~/.gemini/antigravity-cli`) are not listed or opened here.
+### CLI conversations in the WebUI
+
+This is the IDE's **hub** WebUI: it has its own `language_server` and data directory (`~/.gemini/antigravity`), separate from the Antigravity CLI's (`~/.gemini/antigravity-cli`). Out of the box the CLI's conversations do not show up here:
+
+* the hub does notice their summaries, but the WebUI keeps conversations that come from another app out of its sidebar (they only turn up in the `@` mention search, labelled "from CLI");
+* the hub only loads a conversation's content from its own data directory, so opening one ends in "data not found".
+
+`--cli-conversations` (or `CLI_CONVERSATIONS=1` in `.env`, which is what `agy-webui-service.sh` uses by default) makes them show up and open:
+
+* **Mirror.** `scripts/mirror-cli-conversations.py` copies every CLI conversation into `~/.gemini/antigravity/conversations`: before `language_server` starts, and then every `--cli-sync-interval` (60 s). Each copy is a consistent SQLite snapshot — also of a conversation a CLI session is still writing to — installed by an atomic rename. The CLI directory is only read.
+* **Sidebar.** A third bundle patch adds the CLI source to the list of sources the WebUI treats as its own.
+* **Refresh.** The hub loads a conversation into memory the first time it is opened and never reads the file again. When the mirror replaces a copy the WebUI had already loaded, the proxy restarts `language_server` once nobody is using the WebUI — no visible page for 90 s, or no typing for 5 minutes, and no turn in progress — and at most every 3 minutes. Open pages reload themselves.
+
+The copies are copies:
+
+* A CLI conversation continued from the WebUI does not continue in the CLI: those turns exist only in the WebUI's copy, which is then kept and **stops following the CLI** (the proxy logs it as a conflict). Continue CLI conversations in the CLI, or start a new conversation in the WebUI.
+* A conversation deleted in the CLI disappears from the WebUI as well, unless it was continued there.
+* The WebUI shows a CLI conversation as of the last mirror run, not live.
+* Pointing the hub at the CLI's data directory instead (`--app-data-dir antigravity-cli`) does not help: the two engines overwrite each other's `builtin/` skills and `bin/agentapi`, and the sidebar stays empty.
+
+`./agy-webui-service.sh sync` mirrors once right away; `check` also verifies the patch.
 
 ---
 
@@ -126,6 +147,8 @@ You can pass flags after `fg` / `bg` (e.g., `agy-web bg --port 9000`) or configu
 | `AGY_WEBUI_PASSWORD` | `--password` | *(empty)* | Optional HTTP Basic Auth password (recommended if exposing on LAN) |
 | `BASE_PATH` | `--base-path` | *(empty)* | URL path prefix when the WebUI is served behind a reverse proxy on a sub-path (e.g. code-server's `/proxy/3103`). Rewrites HTML/CSS/headers and patches the two base-path helpers in the main bundle; empty = served at the site root, unmodified |
 | `AGY_APP_DATA_DIR` | `--app-data-dir` | `antigravity` | Data directory name under `~/.gemini/` (`antigravity` by default) |
+| `AGY_CLI_CONVERSATIONS` | `--cli-conversations` | off | List and open the conversations of an installed Antigravity CLI in the WebUI by mirroring them into the WebUI's data directory (see [CLI conversations](#cli-conversations-in-the-webui)) |
+| `AGY_CLI_SYNC_INTERVAL` | `--cli-sync-interval` | `60s` | How often those conversations are mirrored; a plain number in the environment variable is seconds |
 | `LS_BIN` | `--ls-bin` | `./bin/language_server` | Path to the official `language_server` binary |
 | `IDE_VERSION` | `--ide-version` | *(from `bin/version.txt`)* | Version string reported to `language_server` |
 | `AGY_API_SERVER_URL` | — | `https://generativelanguage.googleapis.com` | Upstream Google API server URL |
@@ -136,6 +159,7 @@ You can pass flags after `fg` / `bg` (e.g., `agy-web bg --port 9000`) or configu
 | Script | Description |
 | :--- | :--- |
 | `./scripts/update-ls.sh [--check] [--force]` | Check or download the latest official Google `language_server` binary for `linux-arm` / `linux-x64` |
+| `./scripts/mirror-cli-conversations.py [--dry-run] [--json]` | Copy the conversations of an Antigravity CLI into the WebUI's data directory so the WebUI can open them; what `--cli-conversations` runs on its own. `test_mirror_cli_conversations.py` next to it is its test suite |
 | `./scripts/fix-migrated-summaries.sh [--dry-run]` | Utility for users who manually copied conversations from `~/.gemini/antigravity-cli` into `~/.gemini/antigravity`: strips `CORTEX_TRAJECTORY_SOURCE_CLI` tags from `agyhub_summaries_proto.pb`, restores original titles, removes orphan entries without `.db` files, and moves duplicate `~/.gemini/antigravity-cli/conversations` aside into a backup directory |
 
 ### 5. Development & Testing
