@@ -8,11 +8,38 @@ Google's official Antigravity Remote Control routes browser traffic through `ant
 
 **Antigravity WebUI** runs Google's unmodified official `language_server --standalone` binary directly on your machine and exposes its built-in official WebUI over a direct local/LAN HTTP + WebSocket reverse proxy:
 
-* **100% Official Unmodified Core & UI**: Downloads the official `language_server` binary directly from Google's public release bucket (`storage.googleapis.com/antigravity-public/...`). Zero JS/CSS/RPC/WebSocket patching — only swaps the placeholder 🎁 `<link rel="icon">` tag in HTML SPA routes for Google's official Antigravity favicon and Web App Manifest.
+* **100% Official Unmodified Core & UI**: Downloads the official `language_server` binary directly from Google's public release bucket (`storage.googleapis.com/antigravity-public/...`). Zero JS/CSS/RPC/WebSocket patching when served at the site root — only swaps the placeholder 🎁 `<link rel="icon">` tag in HTML SPA routes for Google's official Antigravity favicon and Web App Manifest. (With `--base-path` set, URLs are additionally relocated under that prefix; see [This Fork](#this-fork).)
 * **Direct Local / LAN Access (Zero Cloud Relay)**: No round-trips through US relay servers; connect directly to `http://127.0.0.1:3103` or your LAN IP.
 * **Zero External Go Dependencies**: Built entirely with the Go standard library (`net/http/httputil`, `embed`, `crypto/*`).
 * **Version-Pinned by Default, Update on Demand**: Keeps your downloaded `language_server` version stable until you explicitly choose to check or pull updates.
 * **Standalone**: Does not depend on `agy` CLI or a desktop Electron environment.
+
+## This Fork
+
+Fork of [AcidGr/antigravity-webui](https://github.com/AcidGr/antigravity-webui) with additions for running behind a path-based reverse proxy:
+
+* **`--base-path` / `BASE_PATH`** — serve the WebUI under a sub-path such as code-server's `/proxy/<port>/`.
+* **Default port `3103`** (upstream: `20307`), so the code-server path is `/proxy/3103/`.
+* **`agy-webui-service.sh`** — a service controller for machines without systemd, plus `.env.example`.
+
+### Behind code-server (or any path-based reverse proxy)
+
+The official WebUI addresses everything from the site root, so behind a path-based proxy it needs `BASE_PATH`:
+
+```bash
+cp .env.example .env           # PORT=3103, HOST=127.0.0.1, BASE_PATH=/proxy/3103
+./start.sh update              # first run: download bin/language_server
+./agy-webui-service.sh start
+./agy-webui-service.sh check   # verifies the HTML/JS that is actually served
+```
+
+Open `https://<code-server-host>/proxy/3103/`.
+
+* With a base path the WebUI is only reachable **through the proxy**: code-server strips `/proxy/3103` before forwarding, and the relocated assets do not load from the direct root URL.
+* After `agy-web update`, run `check` again. It fails — and the proxy logs a `WARN` — if Google changed the bundle so that a patch anchor is gone.
+* `start` reuses the login of an installed **Antigravity CLI**: when `~/.gemini/jetski-standalone-oauth-token` (where the standalone `language_server` keeps its credentials) does not exist yet, it is seeded from `~/.gemini/antigravity-cli/antigravity-oauth-token`, which has the same format. The CLI's file is only read; each side refreshes its own copy afterwards.
+
+Note that this is the IDE's **hub** WebUI with its own `language_server` and data directory (`~/.gemini/antigravity`). Conversations of the Antigravity CLI (`~/.gemini/antigravity-cli`) are not listed or opened here.
 
 ---
 
@@ -27,7 +54,7 @@ Google's official Antigravity Remote Control routes browser traffic through `ant
 ## Quick Start
 
 ```bash
-git clone https://github.com/AcidGr/antigravity-webui.git
+git clone https://github.com/windviki/antigravity-webui.git
 cd antigravity-webui
 ./start.sh
 ```
