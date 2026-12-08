@@ -97,6 +97,7 @@ You can pass flags after `fg` / `bg` (e.g., `agy-web bg --port 9000`) or configu
 | `PORT` | `--port` | `20307` | Local HTTP port to listen on |
 | `HOST` | `--bind` | `0.0.0.0` | Bind address(es): single IP, comma-separated list, `127.0.0.1` (localhost-only), or `tailscale` (auto-binds `127.0.0.1` + detected Tailscale interface without exposing LAN) |
 | `AGY_WEBUI_PASSWORD` | `--password` | *(empty)* | Optional HTTP Basic Auth password (recommended if exposing on LAN) |
+| `BASE_PATH` | `--base-path` | *(empty)* | URL path prefix when the WebUI is served behind a reverse proxy on a sub-path (e.g. code-server's `/proxy/20307`). Rewrites HTML/CSS/headers and patches the two base-path helpers in the main bundle; empty = served at the site root, unmodified |
 | `AGY_APP_DATA_DIR` | `--app-data-dir` | `antigravity` | Data directory name under `~/.gemini/` (`antigravity` by default) |
 | `LS_BIN` | `--ls-bin` | `./bin/language_server` | Path to the official `language_server` binary |
 | `IDE_VERSION` | `--ide-version` | *(from `bin/version.txt`)* | Version string reported to `language_server` |

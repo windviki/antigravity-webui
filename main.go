@@ -58,7 +58,16 @@ const webManifestJSON = `{
 }
 `
 
-func serveIconAsset(w http.ResponseWriter, r *http.Request) bool {
+// atBase rewrites the root-absolute, double-quoted URLs this proxy itself embeds
+// (icon links, web manifest) so they resolve under base; "" keeps them as is.
+func atBase(s, base string) string {
+	if base == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, `"/`, `"`+base+`/`)
+}
+
+func serveIconAsset(w http.ResponseWriter, r *http.Request, base string) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
@@ -77,7 +86,7 @@ func serveIconAsset(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodGet {
-			_, _ = io.WriteString(w, webManifestJSON)
+			_, _ = io.WriteString(w, atBase(webManifestJSON, base))
 		}
 		return true
 	default:
@@ -100,13 +109,23 @@ func serveIconAsset(w http.ResponseWriter, r *http.Request) bool {
 
 const sidecarProxyPrefix = "/_sidecar_proxy/"
 
+// sidecarPrefixAt is the URL prefix a sidecar gateway is served under: the
+// sidecar proxy prefix, itself nested under base when the WebUI is not served
+// at the site root.
+func sidecarPrefixAt(port int, base string) string {
+	return fmt.Sprintf("%s%s%d", base, sidecarProxyPrefix, port)
+}
+
 var (
 	headOpenTagRe       = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
 	sidecarRootAttrRe   = regexp.MustCompile(`(?i)(\b(?:src|href|action)\s*=\s*)(?:"(/[^"]*)"|'(/[^']*)')`)
 	setCookiePathAttrRe = regexp.MustCompile(`(?i)(;\s*path=)([^;]*)`)
 )
 
-const mainSidecarIframeShim = `<script data-agy-sidecar-iframe-shim>(function(){
+// ROOT is the base path the WebUI is served under ("" at the site root), so
+// loopback sidecar gateways stay same-origin behind a reverse proxy sub-path.
+const mainSidecarIframeShimTemplate = `<script data-agy-sidecar-iframe-shim>(function(){
+  var ROOT=%q;
   var host=(location.hostname||"").toLowerCase();
   function rewrite(el,val){
     if(typeof val!=="string"||!val)return val;
@@ -118,7 +137,7 @@ const mainSidecarIframeShim = `<script data-agy-sidecar-iframe-shim>(function(){
          (h==="localhost"||h==="127.0.0.1"||h==="::1"||h==="[::1]")&&
          u.port&&!(h===host&&u.port===location.port)&&
          !u.pathname.startsWith("/_sidecar_proxy/")){
-        return location.origin+"/_sidecar_proxy/"+u.port+u.pathname+u.search+u.hash;
+        return location.origin+ROOT+"/_sidecar_proxy/"+u.port+u.pathname+u.search+u.hash;
       }
     }catch(_){}
     return val;
@@ -141,14 +160,31 @@ const mainSidecarIframeShim = `<script data-agy-sidecar-iframe-shim>(function(){
   };
 })();</script>`
 
+func mainSidecarIframeShimAt(base string) string {
+	return fmt.Sprintf(mainSidecarIframeShimTemplate, base)
+}
+
 func buildSidecarRuntimeShim(port int) string {
-	prefix := fmt.Sprintf("%s%d", sidecarProxyPrefix, port)
-	return fmt.Sprintf(`<script data-agy-sidecar-shim>(function(){
-  var P=%q;
-  var PORT=%q;
+	return buildRuntimeShim(sidecarPrefixAt(port, ""), strings.TrimSuffix(sidecarProxyPrefix, "/"), port, "data-agy-sidecar-shim")
+}
+
+// buildRuntimeShim returns a <script> that keeps every URL the embedded web app
+// builds at runtime under prefix: fetch/XHR/EventSource/WebSocket/Worker calls,
+// src/href/action assignments and inline HTML. Root-absolute and same-origin
+// URLs get the prefix; relative, protocol-relative, other-origin and data/blob
+// URLs are left alone, as are URLs already under prefix or sidecarRoot (the
+// sidecar proxy prefix at its place in the URL space). For sidecar gateways
+// (port > 0) absolute loopback URLs on that port are mapped to the same-origin
+// prefix as well.
+func buildRuntimeShim(prefix, sidecarRoot string, port int, attr string) string {
+	return fmt.Sprintf(`<script %[4]s>(function(){
+  var P=%[1]q;
+  var SR=%[2]q;
+  var PORT="%[3]d";
+  function prefixed(p){return p===P||p.startsWith(P+"/");}
   function rw(u){
     if(typeof u!=="string"||!u)return u;
-    if(u.startsWith(P+"/")||u===P)return u;
+    if(prefixed(u))return u;
     if(u.charAt(0)==="#")return u;
     if(/^(?:data|blob|javascript|mailto|tel|about):/i.test(u))return u;
     if(u.charAt(0)==="/"&&u.charAt(1)!=="/")return P+u;
@@ -157,12 +193,16 @@ func buildSidecarRuntimeShim(port int) string {
       var pr=parsed.protocol;
       if(pr!=="http:"&&pr!=="https:"&&pr!=="ws:"&&pr!=="wss:")return u;
       var h=parsed.hostname.toLowerCase();
-      if((h==="localhost"||h==="127.0.0.1"||h==="::1"||h==="[::1]")&&parsed.port===PORT&&!parsed.pathname.startsWith(P+"/")){
+      if((h==="localhost"||h==="127.0.0.1"||h==="::1"||h==="[::1]")&&parsed.port===PORT&&!prefixed(parsed.pathname)){
         var outProto=(pr==="ws:"||pr==="wss:")?(location.protocol==="https:"?"wss:":"ws:"):location.protocol;
         return outProto+"//"+location.host+P+parsed.pathname+parsed.search+parsed.hash;
       }
-      if(parsed.origin===location.origin&&parsed.pathname.charAt(0)==="/"&&!parsed.pathname.startsWith(P+"/")){
+      if(parsed.origin===location.origin&&!prefixed(parsed.pathname)){
         return parsed.origin+P+parsed.pathname+parsed.search+parsed.hash;
+      }
+      if((pr==="ws:"||pr==="wss:")&&parsed.host===location.host&&!prefixed(parsed.pathname)){
+        var wsProto=pr==="wss:"?(location.protocol==="https:"?"wss:":"ws:"):pr;
+        return wsProto+"//"+location.host+P+parsed.pathname+parsed.search+parsed.hash;
       }
     }catch(_){}
     return u;
@@ -213,6 +253,24 @@ func buildSidecarRuntimeShim(port int) string {
     window.WebSocket.CLOSING=OrigWS.CLOSING;
     window.WebSocket.CLOSED=OrigWS.CLOSED;
   }
+  function wrapWorker(Ctor){
+    if(typeof Ctor!=="function")return;
+    var Shim=function(url,options){return new Ctor(typeof url==="string"?rw(url):url,options);};
+    Shim.prototype=Ctor.prototype;
+    Shim.prototype.constructor=Shim;
+    return Shim;
+  }
+  window.Worker=wrapWorker(window.Worker);
+  window.SharedWorker=wrapWorker(window.SharedWorker);
+  try{
+    var push=history.pushState,replace=history.replaceState;
+    function fix(u){
+      if(typeof u!=="string"||u===""||u.charAt(0)!=="/"||u.charAt(1)==="/")return u;
+      return prefixed(u)?u:P+u;
+    }
+    history.pushState=function(s,t,u){return push.call(history,s,t,u==null?u:fix(u))};
+    history.replaceState=function(s,t,u){return replace.call(history,s,t,u==null?u:fix(u))};
+  }catch(_){}
   function hookProp(Ctor,prop){
     if(typeof Ctor==="undefined"||!Ctor.prototype)return;
     var d=Object.getOwnPropertyDescriptor(Ctor.prototype,prop);
@@ -241,7 +299,8 @@ func buildSidecarRuntimeShim(port int) string {
   };
   var ihDesc=Object.getOwnPropertyDescriptor(Element.prototype,"innerHTML");
   if(ihDesc&&ihDesc.set){
-    var htmlAttrRe=/(<(?:img|script|link|audio|video|source|iframe)\b[^>]*?\s(?:src|href)\s*=\s*["'])\/(?!\/|_sidecar_proxy\/)/gi;
+    function esc(s){return s.replace(/[.*+?^${}()|[\]\\\/]/g,"\\$&");}
+    var htmlAttrRe=new RegExp("(<(?:img|script|link|audio|video|source|iframe)\\b[^>]*?\\s(?:src|href)\\s*=\\s*[\"'])/(?!(?:/)|(?:"+esc(P.slice(1))+"/)|(?:"+esc(SR.slice(1))+"/))","gi");
     Object.defineProperty(Element.prototype,"innerHTML",{
       configurable:true,
       enumerable:ihDesc.enumerable,
@@ -252,44 +311,78 @@ func buildSidecarRuntimeShim(port int) string {
       }
     });
   }
-})();</script>`, prefix, strconv.Itoa(port))
+})();</script>`, prefix, sidecarRoot, port, attr)
 }
 
 func injectOfficialIconsHTML(html []byte) []byte {
+	return injectOfficialIconsHTMLAt(html, "")
+}
+
+func injectOfficialIconsHTMLAt(html []byte, base string) []byte {
+	links := []byte(atBase(officialIconLinks, base))
 	if placeholderIconRe.Match(html) {
-		return placeholderIconRe.ReplaceAll(html, []byte(officialIconLinks))
+		return placeholderIconRe.ReplaceAll(html, links)
 	}
-	lower := bytes.ToLower(html)
-	if idx := bytes.Index(lower, []byte("</head>")); idx >= 0 {
-		out := make([]byte, 0, len(html)+len(officialIconLinks)+8)
-		out = append(out, html[:idx]...)
-		out = append(out, '\n')
-		out = append(out, []byte(officialIconLinks)...)
-		out = append(out, '\n')
-		out = append(out, html[idx:]...)
-		return out
-	}
-	return html
+	return insertBeforeFirst(html, []byte("</head>"), links)
 }
 
 func injectMainWebUIHTML(html []byte) []byte {
-	out := injectOfficialIconsHTML(html)
-	lower := bytes.ToLower(out)
-	if idx := bytes.Index(lower, []byte("</head>")); idx >= 0 {
-		res := make([]byte, 0, len(out)+len(mainSidecarIframeShim)+4)
-		res = append(res, out[:idx]...)
-		res = append(res, '\n')
-		res = append(res, []byte(mainSidecarIframeShim)...)
-		res = append(res, '\n')
-		res = append(res, out[idx:]...)
-		return res
+	return injectMainWebUIHTMLAt(html, "")
+}
+
+// injectMainWebUIHTMLAt prepares an HTML document of the main WebUI: official
+// icons, then — when served under a base path — root-absolute src/href/action
+// attributes and the boot shim that keeps runtime-built URLs under the base,
+// plus the sidecar iframe shim before </head>.
+func injectMainWebUIHTMLAt(html []byte, base string) []byte {
+	out := injectOfficialIconsHTMLAt(html, base)
+	if base != "" {
+		out = prefixRootAbsoluteAttrs(out, base, nil)
+	}
+	out = insertBeforeFirst(out, []byte("</head>"), []byte(mainSidecarIframeShimAt(base)))
+	if base != "" {
+		out = insertAfterFirst(out, headOpenTagRe, []byte(basePathBootScript(base)))
 	}
 	return out
 }
 
-func rewriteSidecarHTML(html []byte, port int) []byte {
-	prefix := fmt.Sprintf("%s%d", sidecarProxyPrefix, port)
-	rewritten := sidecarRootAttrRe.ReplaceAllFunc(html, func(match []byte) []byte {
+// insertBeforeFirst inserts snippet before the first case-insensitive
+// occurrence of tag, or returns doc unchanged when the tag is absent.
+func insertBeforeFirst(doc, tag, snippet []byte) []byte {
+	idx := bytes.Index(bytes.ToLower(doc), tag)
+	if idx < 0 {
+		return doc
+	}
+	out := make([]byte, 0, len(doc)+len(snippet)+2)
+	out = append(out, doc[:idx]...)
+	out = append(out, '\n')
+	out = append(out, snippet...)
+	out = append(out, '\n')
+	out = append(out, doc[idx:]...)
+	return out
+}
+
+// insertAfterFirst inserts snippet right after the first match of re, or
+// returns doc unchanged when there is none.
+func insertAfterFirst(doc []byte, re *regexp.Regexp, snippet []byte) []byte {
+	loc := re.FindIndex(doc)
+	if loc == nil {
+		return doc
+	}
+	out := make([]byte, 0, len(doc)+len(snippet)+2)
+	out = append(out, doc[:loc[1]]...)
+	out = append(out, '\n')
+	out = append(out, snippet...)
+	out = append(out, '\n')
+	out = append(out, doc[loc[1]:]...)
+	return out
+}
+
+// prefixRootAbsoluteAttrs prefixes root-absolute src/href/action values (both
+// quote styles) with prefix. Protocol-relative URLs, values already under
+// prefix and those accepted by keep are left alone.
+func prefixRootAbsoluteAttrs(html []byte, prefix string, keep func(string) bool) []byte {
+	return sidecarRootAttrRe.ReplaceAllFunc(html, func(match []byte) []byte {
 		sub := sidecarRootAttrRe.FindSubmatch(match)
 		if len(sub) < 4 {
 			return match
@@ -302,7 +395,7 @@ func rewriteSidecarHTML(html []byte, port int) []byte {
 			pathBytes = sub[3]
 		}
 		p := string(pathBytes)
-		if strings.HasPrefix(p, "//") || strings.HasPrefix(p, sidecarProxyPrefix) {
+		if strings.HasPrefix(p, "//") || p == prefix || strings.HasPrefix(p, prefix+"/") || (keep != nil && keep(p)) {
 			return match
 		}
 		var buf bytes.Buffer
@@ -313,26 +406,39 @@ func rewriteSidecarHTML(html []byte, port int) []byte {
 		buf.WriteByte(quote)
 		return buf.Bytes()
 	})
+}
 
-	shim := buildSidecarRuntimeShim(port)
+func rewriteSidecarHTML(html []byte, port int) []byte {
+	return rewriteSidecarHTMLAt(html, port, "")
+}
+
+func rewriteSidecarHTMLAt(html []byte, port int, base string) []byte {
+	prefix := sidecarPrefixAt(port, base)
+	// Paths already routed through the sidecar proxy (any port) are kept.
+	rewritten := prefixRootAbsoluteAttrs(html, prefix, func(p string) bool {
+		return strings.HasPrefix(p, base+sidecarProxyPrefix)
+	})
+
+	shim := buildRuntimeShim(prefix, strings.TrimSuffix(base+sidecarProxyPrefix, "/"), port, "data-agy-sidecar-shim")
 	if loc := headOpenTagRe.FindIndex(rewritten); loc != nil {
 		out := make([]byte, 0, len(rewritten)+len(shim)+4)
 		out = append(out, rewritten[:loc[1]]...)
 		out = append(out, '\n')
-		out = append(out, []byte(shim)...)
+		out = append(out, shim...)
 		out = append(out, '\n')
 		out = append(out, rewritten[loc[1]:]...)
 		return out
 	}
 	out := make([]byte, 0, len(rewritten)+len(shim)+2)
-	out = append(out, []byte(shim)...)
+	out = append(out, shim...)
 	out = append(out, '\n')
 	out = append(out, rewritten...)
 	return out
 }
 
-func rewriteSidecarSetCookie(cookie string, port int) string {
-	prefix := fmt.Sprintf("%s%d", sidecarProxyPrefix, port)
+// rewriteSetCookiePath scopes a Set-Cookie header to the directory prefix
+// (".../"), keeping a Path= that already lives under it.
+func rewriteSetCookiePath(cookie, prefix string) string {
 	if loc := setCookiePathAttrRe.FindStringSubmatchIndex(cookie); loc != nil {
 		pathVal := strings.TrimSpace(cookie[loc[4]:loc[5]])
 		newPath := prefix + "/"
@@ -346,17 +452,39 @@ func rewriteSidecarSetCookie(cookie string, port int) string {
 	return cookie + "; Path=" + prefix + "/"
 }
 
+func rewriteSidecarSetCookie(cookie string, port int) string {
+	return rewriteSidecarSetCookieAt(cookie, port, "")
+}
+
+func rewriteSidecarSetCookieAt(cookie string, port int, base string) string {
+	return rewriteSetCookiePath(cookie, sidecarPrefixAt(port, base))
+}
+
+// prefixRootAbsoluteURL prefixes a root-absolute URL or path with base;
+// absolute, protocol-relative and already-prefixed values are returned as is.
+func prefixRootAbsoluteURL(v, base string) string {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") {
+		return v
+	}
+	if trimmed == base || strings.HasPrefix(trimmed, base+"/") {
+		return v
+	}
+	return base + trimmed
+}
+
 func rewriteSidecarLocation(location string, port int) string {
-	prefix := fmt.Sprintf("%s%d", sidecarProxyPrefix, port)
+	return rewriteSidecarLocationAt(location, port, "")
+}
+
+func rewriteSidecarLocationAt(location string, port int, base string) string {
+	prefix := sidecarPrefixAt(port, base)
 	trimmed := strings.TrimSpace(location)
 	if trimmed == "" {
 		return location
 	}
 	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
-		if strings.HasPrefix(trimmed, prefix+"/") || trimmed == prefix {
-			return trimmed
-		}
-		return prefix + trimmed
+		return prefixRootAbsoluteURL(trimmed, prefix)
 	}
 	if u, err := url.Parse(trimmed); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
 		h := strings.ToLower(u.Hostname())
@@ -592,11 +720,177 @@ func isPotentialHTMLRoute(r *http.Request) bool {
 	return lastSeg != "" && !strings.Contains(lastSeg, ".")
 }
 
+// ---------------------------------------------------------------------------
+// Base path support (reverse proxy on a sub-path, e.g. code-server /proxy/<port>/)
+// ---------------------------------------------------------------------------
+
+// normalizeBasePath canonicalises --base-path: "" or "/" means the site root
+// (no rewriting), otherwise "/some/prefix" without a trailing slash. Only URL
+// path characters are accepted because the value is embedded in HTML and JS.
+func normalizeBasePath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" || p == "/" {
+		return "", nil
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("base path %q must start with /", raw)
+	}
+	p = strings.TrimRight(p, "/")
+	for _, r := range p {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(`._~/-`, r)) {
+			return "", fmt.Errorf("base path %q may only contain A-Z a-z 0-9 and . _ ~ / -", raw)
+		}
+	}
+	return p, nil
+}
+
+// basePathBootScript defines the regexp the patched WebUI bundle uses to
+// recognise the base path (see patchWebUIBundle) and loads the runtime shim.
+func basePathBootScript(base string) string {
+	var b strings.Builder
+	b.WriteString(`<script>window.__AGY_BASE_PATH_RE__=/^`)
+	for _, r := range base {
+		if strings.ContainsRune(`\./*+?()|[]{}^$/`, r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	b.WriteString(`(?=\/|$)/;</script>` + "\n")
+	b.WriteString(buildRuntimeShim(base, strings.TrimSuffix(base+sidecarProxyPrefix, "/"), 0, "data-agy-base-path-shim"))
+	return b.String()
+}
+
+// The official WebUI bundle derives every base-path-aware URL from one helper
+// (router basepath, worker / icon / audio asset URLs, the initial route):
+//
+//	function zk(){if(xk()&&typeof window!=="undefined"){let a=window.location.pathname.match(moa);return a?a[0]:void 0}}
+//
+// xk() is only true in Google's hosted Remote Control deployment, whose prefix
+// matches moa (/web/<x>), so under a self-chosen prefix the helper answers
+// undefined. The patch lets it also match the prefix this proxy is served
+// under; the regexp is defined by basePathBootScript. The RPC client takes its
+// base URL from a second helper,
+//
+//	function $ye(){return window.location.origin}
+//
+// which gets the same prefix appended. Both anchors are matched structurally so
+// minified renames survive, and a missing anchor is reported once, loudly.
+var (
+	basepathHelperRe = regexp.MustCompile(`function ([A-Za-z0-9_$]+)\(\)\{if\(([A-Za-z0-9_$]+)\(\)&&typeof window!=="undefined"\)\{let a=window\.location\.pathname\.match\(([A-Za-z0-9_$]+)\);return a\?a\[0\]:void 0\}\}`)
+	lsBaseURLRe      = regexp.MustCompile(`function ([A-Za-z0-9_$]+)\(\)\{return window\.location\.origin\}`)
+	// Found in the main bundle only; tells it apart from the smaller secondary
+	// bundles and workers that legitimately contain neither anchor.
+	mainBundleMarker = `window.__APP_CONFIG__?.isRemoteControl`
+
+	bundleWarnings sync.Map
+)
+
+func warnBundleOnce(key, format string, args ...any) {
+	if _, loaded := bundleWarnings.LoadOrStore(key, true); loaded {
+		return
+	}
+	log.Printf("[antigravity-webui] WARN: "+format, args...)
+}
+
+// patchWebUIBundle applies the base-path patches to a JavaScript response.
+func patchWebUIBundle(js []byte) []byte {
+	s := string(js)
+	if !strings.Contains(s, mainBundleMarker) {
+		return js
+	}
+	if len(basepathHelperRe.FindAllString(s, -1)) != 1 {
+		warnBundleOnce("basepath-helper", "the WebUI bundle's base-path helper was not recognised, so the router "+
+			"does not know the base path and will most likely fail to render its routes; update basepathHelperRe "+
+			"in this proxy for the current bundle")
+		return js
+	}
+	out := basepathHelperRe.ReplaceAllStringFunc(s, func(match string) string {
+		sub := basepathHelperRe.FindStringSubmatch(match)
+		return `function ` + sub[1] + `(){if(typeof window!=="undefined"){let a=window.location.pathname.match(window.__AGY_BASE_PATH_RE__||` +
+			sub[3] + `);return a?a[0]:void 0}}`
+	})
+	helper := basepathHelperRe.FindStringSubmatch(s)[1]
+	switch len(lsBaseURLRe.FindAllString(out, -1)) {
+	case 1:
+		out = lsBaseURLRe.ReplaceAllStringFunc(out, func(match string) string {
+			name := lsBaseURLRe.FindStringSubmatch(match)[1]
+			return `function ` + name + `(){return window.location.origin+(typeof ` + helper + `==="function"?` + helper + `()||"":"")}`
+		})
+	case 0:
+		warnBundleOnce("ls-base-url", "the WebUI bundle's RPC base URL helper was not recognised; RPC calls rely on the "+
+			"runtime shim alone; update lsBaseURLRe in this proxy for the current bundle")
+	default:
+		warnBundleOnce("ls-base-url", "found several candidates for the WebUI bundle's RPC base URL helper, none were "+
+			"patched; RPC calls rely on the runtime shim alone; update lsBaseURLRe in this proxy for the current bundle")
+	}
+	return []byte(out)
+}
+
+// cssURLRe matches the head of a root-absolute url() reference, quoted or not.
+// The captured character after the slash excludes protocol-relative URLs
+// (url(//host/x)) and the bare root url(/).
+var cssURLRe = regexp.MustCompile(`(?i)(url\(\s*['"]?)/([^/'"])`)
+
+// rewriteCSSURLs prefixes root-absolute url() references in a stylesheet.
+func rewriteCSSURLs(css []byte, base string) []byte {
+	return cssURLRe.ReplaceAll(css, []byte(`${1}`+base+`/${2}`))
+}
+
+// isTextAssetPath reports whether a request path names a script or stylesheet,
+// i.e. a body the proxy rewrites when a base path is configured.
+func isTextAssetPath(p string) bool {
+	lastSeg := p[strings.LastIndex(p, "/")+1:]
+	return strings.HasSuffix(lastSeg, ".js") || strings.HasSuffix(lastSeg, ".mjs") || strings.HasSuffix(lastSeg, ".css")
+}
+
+// reportingEndpointsPathRe matches a root-absolute endpoint value in a
+// Reporting-Endpoints header (crash-reporting="/_crash_report?nonce=...").
+var reportingEndpointsPathRe = regexp.MustCompile(`="(/[^"]*)"`)
+
+// rewriteResponsePathHeaders keeps redirects, cookies and the crash-reporting
+// endpoint of the main WebUI under base.
+func rewriteResponsePathHeaders(resp *http.Response, base string) {
+	if loc := resp.Header.Get("Location"); loc != "" {
+		resp.Header.Set("Location", prefixRootAbsoluteURL(loc, base))
+	}
+	if cookies := resp.Header["Set-Cookie"]; len(cookies) > 0 {
+		rewritten := make([]string, len(cookies))
+		for i, c := range cookies {
+			rewritten[i] = rewriteSetCookiePath(c, base)
+		}
+		resp.Header["Set-Cookie"] = rewritten
+	}
+	if re := resp.Header.Get("Reporting-Endpoints"); re != "" {
+		resp.Header.Set("Reporting-Endpoints", reportingEndpointsPathRe.ReplaceAllString(re, `="`+base+`$1"`))
+	}
+}
+
+// rewriteResponseBody replaces a buffered response body with the result of
+// rewrite and fixes the declared length.
+func rewriteResponseBody(resp *http.Response, rewrite func([]byte) []byte) error {
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return err
+	}
+	updated := rewrite(body)
+	resp.Body = io.NopCloser(bytes.NewReader(updated))
+	resp.ContentLength = int64(len(updated))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
+	return nil
+}
+
 func buildProxyHandler(target *url.URL, csrfToken string) http.Handler {
-	return buildProxyHandlerWithSidecars(target, csrfToken, nil)
+	return buildProxyHandlerAt(target, csrfToken, nil, "")
 }
 
 func buildProxyHandlerWithSidecars(target *url.URL, csrfToken string, sidecarAllowed sidecarAllowFunc) http.Handler {
+	return buildProxyHandlerAt(target, csrfToken, sidecarAllowed, "")
+}
+
+// buildProxyHandlerAt serves the WebUI under base ("" = site root, no URL
+// rewriting) and lets the same-origin sidecar proxy share that prefix.
+func buildProxyHandlerAt(target *url.URL, csrfToken string, sidecarAllowed sidecarAllowFunc, base string) http.Handler {
 	// Pure reverse proxy: HTTP/1.1 + WebSocket passthrough + zero-buffer streaming.
 	// Replaces the 🎁 placeholder favicon tag and injects a minimal same-origin iframe
 	// shim in HTML SPA documents so UI sidecars (e.g. Swarm) also work over remote/Tailscale access.
@@ -632,6 +926,10 @@ func buildProxyHandlerWithSidecars(target *url.URL, csrfToken string, sidecarAll
 			req.Header.Del("Accept-Encoding")
 			req.Header.Del("If-None-Match")
 			req.Header.Del("If-Modified-Since")
+		} else if base != "" && isTextAssetPath(req.URL.Path) {
+			// Scripts and stylesheets are rewritten below, so they must arrive as
+			// plain bytes; validators are kept so cached copies still revalidate.
+			req.Header.Del("Accept-Encoding")
 		}
 	}
 	proxy.ModifyResponse = func(resp *http.Response) error {
@@ -641,20 +939,34 @@ func buildProxyHandlerWithSidecars(target *url.URL, csrfToken string, sidecarAll
 					resp.Header.Set("Access-Control-Allow-Origin", clientOrigin)
 				}
 			}
-			if resp.Request.Method == http.MethodGet &&
-				resp.StatusCode == http.StatusOK &&
-				strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") &&
-				resp.Header.Get("Content-Encoding") == "" {
-				body, err := io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-				if err != nil {
-					return err
+			if resp.Request.Method == http.MethodGet && resp.StatusCode == http.StatusOK {
+				contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+				isScript := base != "" && strings.Contains(contentType, "javascript")
+				if resp.Header.Get("Content-Encoding") == "" {
+					var err error
+					switch {
+					case strings.Contains(contentType, "text/html"):
+						err = rewriteResponseBody(resp, func(body []byte) []byte {
+							return injectMainWebUIHTMLAt(body, base)
+						})
+						resp.Header.Del("ETag")
+					case isScript:
+						err = rewriteResponseBody(resp, patchWebUIBundle)
+					case base != "" && strings.Contains(contentType, "text/css"):
+						err = rewriteResponseBody(resp, func(body []byte) []byte {
+							return rewriteCSSURLs(body, base)
+						})
+					}
+					if err != nil {
+						return err
+					}
+				} else if isScript {
+					warnBundleOnce("compressed-script", "upstream sent a compressed script, so the base-path patches were "+
+						"not applied to it")
 				}
-				updated := injectMainWebUIHTML(body)
-				resp.Body = io.NopCloser(bytes.NewReader(updated))
-				resp.ContentLength = int64(len(updated))
-				resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
-				resp.Header.Del("ETag")
+			}
+			if base != "" {
+				rewriteResponsePathHeaders(resp, base)
 			}
 		}
 		return nil
@@ -689,7 +1001,7 @@ func buildProxyHandlerWithSidecars(target *url.URL, csrfToken string, sidecarAll
 			return
 		}
 		if needsRedirect {
-			dest := fmt.Sprintf("%s%d/", sidecarProxyPrefix, port)
+			dest := sidecarPrefixAt(port, base) + "/"
 			if r.URL.RawQuery != "" {
 				dest += "?" + r.URL.RawQuery
 			}
@@ -701,7 +1013,7 @@ func buildProxyHandlerWithSidecars(target *url.URL, csrfToken string, sidecarAll
 			Scheme: "http",
 			Host:   fmt.Sprintf("127.0.0.1:%d", port),
 		}
-		prefix := fmt.Sprintf("%s%d", sidecarProxyPrefix, port)
+		prefix := sidecarPrefixAt(port, base)
 		sp := &httputil.ReverseProxy{
 			FlushInterval: -1,
 			Transport:     sidecarTransport,
@@ -734,12 +1046,12 @@ func buildProxyHandlerWithSidecars(target *url.URL, csrfToken string, sidecarAll
 				if cookies := resp.Header["Set-Cookie"]; len(cookies) > 0 {
 					rewritten := make([]string, len(cookies))
 					for i, c := range cookies {
-						rewritten[i] = rewriteSidecarSetCookie(c, port)
+						rewritten[i] = rewriteSidecarSetCookieAt(c, port, base)
 					}
 					resp.Header["Set-Cookie"] = rewritten
 				}
 				if loc := resp.Header.Get("Location"); loc != "" {
-					resp.Header.Set("Location", rewriteSidecarLocation(loc, port))
+					resp.Header.Set("Location", rewriteSidecarLocationAt(loc, port, base))
 				}
 				if resp.Request != nil &&
 					resp.Request.Method == http.MethodGet &&
@@ -750,7 +1062,7 @@ func buildProxyHandlerWithSidecars(target *url.URL, csrfToken string, sidecarAll
 					if err != nil {
 						return err
 					}
-					updated := rewriteSidecarHTML(body, port)
+					updated := rewriteSidecarHTMLAt(body, port, base)
 					resp.Body = io.NopCloser(bytes.NewReader(updated))
 					resp.ContentLength = int64(len(updated))
 					resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
@@ -774,7 +1086,7 @@ func buildProxyHandlerWithSidecars(target *url.URL, csrfToken string, sidecarAll
 			serveSidecarProxy(w, r)
 			return
 		}
-		if serveIconAsset(w, r) {
+		if serveIconAsset(w, r, base) {
 			return
 		}
 		proxy.ServeHTTP(w, r)
@@ -1115,7 +1427,13 @@ func main() {
 	appDataDir := flag.String("app-data-dir", envOr("AGY_APP_DATA_DIR", "antigravity"), "Antigravity data directory under ~/.gemini (default: antigravity)")
 	ideVersion := flag.String("ide-version", envOr("IDE_VERSION", ""), "IDE version reported to language_server")
 	password := flag.String("password", envOr("AGY_WEBUI_PASSWORD", ""), "Optional HTTP Basic Auth password")
+	basePath := flag.String("base-path", envOr("BASE_PATH", ""), "URL path prefix when served behind a reverse proxy on a sub-path (e.g. /proxy/3103); empty = site root")
 	flag.Parse()
+
+	base, err := normalizeBasePath(*basePath)
+	if err != nil {
+		log.Fatalf("base-path: %v", err)
+	}
 
 	absLS, err := filepath.Abs(*lsBin)
 	if err != nil {
@@ -1161,7 +1479,8 @@ func main() {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "AGY_WEBUI_PASSWORD=") || strings.HasPrefix(kv, "HOST=") || strings.HasPrefix(kv, "PORT=") {
+		if strings.HasPrefix(kv, "AGY_WEBUI_PASSWORD=") || strings.HasPrefix(kv, "HOST=") || strings.HasPrefix(kv, "PORT=") ||
+			strings.HasPrefix(kv, "BASE_PATH=") {
 			continue
 		}
 		env = append(env, kv)
@@ -1215,7 +1534,7 @@ func main() {
 	sidecarReg := newSidecarPortRegistry(target, csrfToken)
 	go sidecarReg.Start(ctx)
 
-	handler := buildProxyHandlerWithSidecars(target, csrfToken, sidecarReg.IsAllowed)
+	handler := buildProxyHandlerAt(target, csrfToken, sidecarReg.IsAllowed, base)
 
 	bindHosts := resolveBindHosts(*bind, detectTailscaleIPv4s)
 	srv := &http.Server{
@@ -1243,6 +1562,9 @@ func main() {
 	log.Printf("[antigravity-webui] Official WebUI ready (pure passthrough, zero patches)")
 	log.Printf("[antigravity-webui] Upstream: %s (pid=%d)", target.String(), lsPID)
 	log.Printf("[antigravity-webui] Listening on %s", strings.Join(listenURLs, ", "))
+	if base != "" {
+		log.Printf("[antigravity-webui] Base path: %s (open the WebUI at <proxy origin>%s/)", base, base)
+	}
 	if *password != "" {
 		log.Printf("[antigravity-webui] HTTP Basic Auth enabled")
 	}
