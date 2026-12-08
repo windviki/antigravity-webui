@@ -1200,11 +1200,15 @@ func main() {
 
 	lsPort, err := waitForWebUIPort(ctx, lsPID, lsDone)
 	if err != nil {
+		// log.Fatalf skips the deferred cleanup; without this the child would
+		// outlive the proxy.
+		terminateLS()
 		log.Fatalf("language_server startup failed: %v (see %s)", err, lsLogPath)
 	}
 
 	target, err := url.Parse(fmt.Sprintf("https://127.0.0.1:%d", lsPort))
 	if err != nil {
+		terminateLS()
 		log.Fatalf("parse upstream url: %v", err)
 	}
 
@@ -1229,6 +1233,7 @@ func main() {
 			for _, openLn := range listeners {
 				_ = openLn.Close()
 			}
+			terminateLS()
 			log.Fatalf("listen %s failed: %v", addr, err)
 		}
 		listeners = append(listeners, ln)
