@@ -259,7 +259,7 @@ check() {
     info "未配置 BASE_PATH（按站点根路径访问），只检查注入脚本"
   else
     [[ "$html" == *'window.__AGY_BASE_PATH_RE__='* ]] && info "✓ HTML 已注入基路径定义" || { info "✗ HTML 缺少基路径定义"; bad=1; }
-    [[ "$html" == *"src=\"$BASE_PATH/main.js\""* ]] && info "✓ HTML 资源路径已加前缀" || { info "✗ HTML 资源路径未加前缀"; bad=1; }
+    [[ "$html" == *"src=\"$BASE_PATH/main.js\""* || "$html" == *"src=\"$BASE_PATH/main.js?"* ]] && info "✓ HTML 资源路径已加前缀" || { info "✗ HTML 资源路径未加前缀"; bad=1; }
     [[ "$js" == *'window.__AGY_BASE_PATH_RE__||'* ]] && info "✓ main.js 基路径钩子补丁生效" || { info "✗ main.js 未打上基路径钩子补丁：官方 bundle 变了，见 $LOG_FILE 里的 WARN"; bad=1; }
     [[ "$js" =~ window\.location\.origin\+\(typeof\ [A-Za-z0-9_\$]+===\"function\"\?[A-Za-z0-9_\$]+\(\)\|\|\"\":\"\"\) ]] \
       && info "✓ main.js RPC 基地址补丁生效" || { info "✗ main.js 未打上 RPC 基地址补丁：官方 bundle 变了，见 $LOG_FILE 里的 WARN"; bad=1; }
