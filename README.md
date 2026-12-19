@@ -22,6 +22,32 @@ Fork of [AcidGr/antigravity-webui](https://github.com/AcidGr/antigravity-webui) 
 * **`--cli-conversations` / `CLI_CONVERSATIONS`** — list and open the conversations of an installed Antigravity CLI in the WebUI, by mirroring them into the WebUI's data directory.
 * **Default port `3103`** (upstream: `20307`), so the code-server path is `/proxy/3103/`.
 * **`agy-webui-service.sh`** — a service controller for machines without systemd, plus `.env.example`.
+* **`--ui-locale` / `UI_LOCALE`** — serve the official WebUI in another language such as `zh-CN`, without modifying the app bundle (see [Chinese UI](#chinese-ui-and-other-ui-locales)).
+* **`language_server` 2.42 transport compatibility** — 2.42 serves the embedded WebUI over HTTP instead of the earlier self-signed HTTPS server; the proxy probes both schemes and follows whichever the binary offers.
+
+### Chinese UI (and other UI locales)
+
+The official `language_server` already ships its WebUI translations (`i18n/zh-CN.json`, etc.) and a native `--locale` flag. Set `UI_LOCALE=zh-CN` in `.env` (or pass `--ui-locale zh-CN`):
+
+```bash
+UI_LOCALE=zh-CN ./agy-webui-service.sh restart
+./agy-webui-service.sh check     # also verifies locale + i18n boot script
+```
+
+The launcher-level script is the non-invasive equivalent of the desktop app's
+developer-mode + `app_storage.json` + CDP approach: the proxy passes
+`--locale` to the official binary and injects a tiny boot script that sets
+`window.__APP_CONFIG__.devMode=true` and the `enable-i18n` developer flag
+override in the browser's `localStorage`. The signed app, `app.asar`, the web
+bundle and the `language_server` binary are never patched. This works with both
+the HTTPS WebUI of `language_server` 2.41 and earlier and the HTTP WebUI
+introduced in 2.42; the proxy probes both schemes.
+
+To restore the default English UI, set `UI_LOCALE=` (or remove the line) in
+`.env` and run `./agy-webui-service.sh restart`, then refresh the page. The
+one-time `localStorage` override can optionally be cleared with
+`localStorage.removeItem("jetski.developer.customFlagOverrides")` in the
+browser console (without developer mode it is ignored anyway).
 
 ### Behind code-server (or any path-based reverse proxy)
 
@@ -149,6 +175,7 @@ You can pass flags after `fg` / `bg` (e.g., `agy-web bg --port 9000`) or configu
 | `AGY_APP_DATA_DIR` | `--app-data-dir` | `antigravity` | Data directory name under `~/.gemini/` (`antigravity` by default) |
 | `AGY_CLI_CONVERSATIONS` | `--cli-conversations` | off | List and open the conversations of an installed Antigravity CLI in the WebUI by mirroring them into the WebUI's data directory (see [CLI conversations](#cli-conversations-in-the-webui)) |
 | `AGY_CLI_SYNC_INTERVAL` | `--cli-sync-interval` | `60s` | How often those conversations are mirrored; a plain number in the environment variable is seconds |
+| `UI_LOCALE` (or `AGY_UI_LOCALE`) | `--ui-locale` | *(empty)* | UI locale passed to the official `language_server` as `--locale` (IETF BCP 47, e.g. `zh-CN`); empty follows the browser. Also injects the launcher-level `enable-i18n` boot script; see [Chinese UI](#chinese-ui-and-other-ui-locales). The language_server binary must contain `i18n/<locale>.json` |
 | `LS_BIN` | `--ls-bin` | `./bin/language_server` | Path to the official `language_server` binary |
 | `IDE_VERSION` | `--ide-version` | *(from `bin/version.txt`)* | Version string reported to `language_server` |
 | `AGY_API_SERVER_URL` | — | `https://generativelanguage.googleapis.com` | Upstream Google API server URL |

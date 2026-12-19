@@ -39,6 +39,7 @@
 #   EXTERNAL_HOST=example.com  反向代理对外的域名，只用来打印访问地址
 #   CLI_CONVERSATIONS=1        在 WebUI 里列出并打开 agy CLI 的会话（见上），0 关闭
 #   CLI_SYNC_INTERVAL=60       镜像 CLI 会话的间隔（秒）
+#   UI_LOCALE=zh-CN            WebUI 界面语言（IETF BCP 47，如 zh-CN）；留空则用官方默认
 
 set -u
 
@@ -52,6 +53,7 @@ env_base="${BASE_PATH:-}"
 env_ext="${EXTERNAL_HOST:-}"
 env_cli="${CLI_CONVERSATIONS:-}"
 env_sync="${CLI_SYNC_INTERVAL:-}"
+env_locale="${UI_LOCALE:-}"
 if [[ -f .env ]]; then
   while IFS='=' read -r k v; do
     case "$k" in
@@ -61,6 +63,7 @@ if [[ -f .env ]]; then
       EXTERNAL_HOST)      env_ext="${env_ext:-$v}" ;;
       CLI_CONVERSATIONS)  env_cli="${env_cli:-$v}" ;;
       CLI_SYNC_INTERVAL)  env_sync="${env_sync:-$v}" ;;
+      UI_LOCALE)          env_locale="${env_locale:-$v}" ;;
     esac
   done < <(sed -E 's/^(export[[:space:]]+)?([A-Za-z_]+)=[[:space:]]*"?([^"]*)"?[[:space:]]*$/\2=\3/' .env)
 fi
@@ -75,6 +78,7 @@ case "$env_cli" in
 esac
 CLI_SYNC_INTERVAL="${env_sync:-60}"
 case "$CLI_SYNC_INTERVAL" in ''|*[!0-9]*) CLI_SYNC_INTERVAL=60 ;; esac
+UI_LOCALE="${env_locale:-}"
 
 BIN="$SCRIPT_DIR/antigravity-webui"
 LS="$SCRIPT_DIR/bin/language_server"
@@ -159,6 +163,7 @@ start() {
     # CLI 会话镜像：没有 agy CLI、或现有二进制还不认识这个参数时，照常启动，只是不带它
     local args=("$BIN" --port "$PORT" --bind "$HOST")
     [[ -n "$BASE_PATH" ]] && args+=(--base-path "$BASE_PATH")
+    [[ -n "$UI_LOCALE" ]] && args+=(--ui-locale "$UI_LOCALE")
     if [[ "$CLI_CONVERSATIONS" == 1 ]]; then
       if [[ ! -d "$CLI_CONVERSATIONS_DIR" ]]; then
         info "未找到 agy CLI 的会话目录（$CLI_CONVERSATIONS_DIR），不镜像 CLI 会话"
@@ -234,6 +239,7 @@ status() {
   else
     printf 'CLI 会话镜像    : 关\n'
   fi
+  printf '界面语言        : %s\n' "${UI_LOCALE:-官方默认（跟随浏览器）}"
 }
 
 # 立即镜像一遍 agy CLI 的会话（proxy 运行时本来每分钟自动做一次；结果要等 hub
@@ -263,6 +269,12 @@ check() {
     [[ "$js" == *'window.__AGY_BASE_PATH_RE__||'* ]] && info "✓ main.js 基路径钩子补丁生效" || { info "✗ main.js 未打上基路径钩子补丁：官方 bundle 变了，见 $LOG_FILE 里的 WARN"; bad=1; }
     [[ "$js" =~ window\.location\.origin\+\(typeof\ [A-Za-z0-9_\$]+===\"function\"\?[A-Za-z0-9_\$]+\(\)\|\|\"\":\"\"\) ]] \
       && info "✓ main.js RPC 基地址补丁生效" || { info "✗ main.js 未打上 RPC 基地址补丁：官方 bundle 变了，见 $LOG_FILE 里的 WARN"; bad=1; }
+  fi
+  if [[ -n "$UI_LOCALE" ]]; then
+    [[ "$html" == *"\"locale\":\"$UI_LOCALE\""* ]] \
+      && info "✓ language_server 已把界面语言设为 $UI_LOCALE" || { info "✗ HTML 的 __APP_CONFIG__ 里没有 locale=$UI_LOCALE"; bad=1; }
+    [[ "$html" == *'data-agy-ui-i18n-shim'* ]] \
+      && info "✓ 已注入 i18n 启动脚本（devMode + enable-i18n，不改应用包）" || { info "✗ HTML 缺少 i18n 启动脚本"; bad=1; }
   fi
   if [[ "$CLI_CONVERSATIONS" == 1 ]]; then
     [[ "$js" == *'CortexTrajectorySource.CLI||'* ]] \

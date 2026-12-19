@@ -922,16 +922,33 @@ func buildProxyHandlerAt(target *url.URL, csrfToken string, sidecarAllowed sidec
 type proxyOptions struct {
 	base             string // URL path prefix the WebUI is served under ("" = site root)
 	cliConversations bool   // mirror the CLI's conversations: bundle patch, shim, endpoints
+	uiLocale         string // non-empty: enable the WebUI's built-in i18n for this locale
 	generation       string // identifies one run of language_server in the shim
 	onActivity       func(input, draft bool)
 }
 
 // extraHead is the script to add to every WebUI document.
 func (o proxyOptions) extraHead() string {
-	if !o.cliConversations {
-		return ""
+	var b strings.Builder
+	if o.uiLocale != "" {
+		// The official WebUI only loads its i18n catalogs when the
+		// enable-i18n Mendel experiment is on. It can also be switched on by a
+		// developer flag override; a launcher-level boot script is the
+		// non-invasive equivalent of the app's developer mode + app_storage
+		// override (the app package itself stays untouched).
+		b.WriteString(`<script data-agy-ui-i18n-shim>(function(){` +
+			`try{var k="jetski.developer.customFlagOverrides",o=null;` +
+			`try{o=JSON.parse(window.localStorage.getItem(k)||"{}")}catch(e){}` +
+			`if(!o||typeof o!=="object"||Array.isArray(o))o={};` +
+			`if(o["enable-i18n"]!==true){o["enable-i18n"]=true;window.localStorage.setItem(k,JSON.stringify(o))}` +
+			`}catch(e){}` +
+			`if(window.__APP_CONFIG__){window.__APP_CONFIG__.devMode=true}` +
+			`})();</script>`)
 	}
-	return cliConversationsShim(o.generation)
+	if o.cliConversations {
+		b.WriteString(cliConversationsShim(o.generation))
+	}
+	return b.String()
 }
 
 func buildProxyHandlerWithOptions(target *url.URL, csrfToken string, sidecarAllowed sidecarAllowFunc, opt proxyOptions) http.Handler {
@@ -1325,8 +1342,8 @@ var probeClient = &http.Client{
 	},
 }
 
-func servesWebUI(port int) bool {
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/", port), nil)
+func servesWebUI(scheme string, port int) bool {
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s://127.0.0.1:%d/", scheme, port), nil)
 	if err != nil {
 		return false
 	}
@@ -1346,7 +1363,20 @@ func servesWebUI(port int) bool {
 	return strings.Contains(string(head), "__APP_CONFIG__")
 }
 
-func waitForWebUIPort(ctx context.Context, pid int, lsDone <-chan error) (int, error) {
+// webUIScheme reports how the WebUI is served on port: official language_server
+// builds up to 2.41 listened with a self-signed HTTPS server, while 2.42 serves
+// the same embedded WebUI over HTTP. Try HTTPS first so older builds keep their
+// existing route, then fall back to HTTP.
+func webUIScheme(port int) (string, bool) {
+	for _, scheme := range []string{"https", "http"} {
+		if servesWebUI(scheme, port) {
+			return scheme, true
+		}
+	}
+	return "", false
+}
+
+func waitForWebUIPort(ctx context.Context, pid int, lsDone <-chan error) (int, string, error) {
 	deadline := time.NewTimer(45 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(250 * time.Millisecond)
@@ -1355,15 +1385,15 @@ func waitForWebUIPort(ctx context.Context, pid int, lsDone <-chan error) (int, e
 	for {
 		select {
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, "", ctx.Err()
 		case err := <-lsDone:
-			return 0, fmt.Errorf("language_server exited before becoming ready: %w", err)
+			return 0, "", fmt.Errorf("language_server exited before becoming ready: %w", err)
 		case <-deadline.C:
-			return 0, errors.New("timed out waiting for language_server WebUI port")
+			return 0, "", errors.New("timed out waiting for language_server WebUI port")
 		case <-ticker.C:
 			for _, p := range listeningPortsForPID(pid) {
-				if servesWebUI(p) {
-					return p, nil
+				if scheme, ok := webUIScheme(p); ok {
+					return p, scheme, nil
 				}
 			}
 		}
@@ -1489,6 +1519,7 @@ func resolveBindHosts(spec string, detectTS func() []string) []string {
 // serveConfig is what every run of language_server has in common.
 type serveConfig struct {
 	lsBin, lsLogPath, shimDir, appDataDir, bind, password string
+	uiLocale                                              string
 	lsArgs                                                []string // command line without the CSRF token, which is new for every run
 	port                                                  int
 	base                                                  string
@@ -1513,6 +1544,7 @@ func main() {
 	ideVersion := flag.String("ide-version", envOr("IDE_VERSION", ""), "IDE version reported to language_server")
 	password := flag.String("password", envOr("AGY_WEBUI_PASSWORD", ""), "Optional HTTP Basic Auth password")
 	basePath := flag.String("base-path", envOr("BASE_PATH", ""), "URL path prefix when served behind a reverse proxy on a sub-path (e.g. /proxy/3103); empty = site root")
+	uiLocale := flag.String("ui-locale", envOr("AGY_UI_LOCALE", envOr("UI_LOCALE", "")), "UI locale passed to language_server (IETF BCP 47, e.g. zh-CN); empty = official default")
 	flag.Parse()
 
 	base, err := normalizeBasePath(*basePath)
@@ -1553,9 +1585,12 @@ func main() {
 		"--enable_sidecars",
 		"--disable_telemetry",
 	}
+	if l := strings.TrimSpace(*uiLocale); l != "" {
+		lsArgs = append(lsArgs, "--locale", l)
+	}
 	cfg := serveConfig{
 		lsBin: absLS, lsLogPath: filepath.Join(runtimeDir, "language_server.log"), shimDir: shimDir, appDataDir: *appDataDir,
-		bind: *bind, password: *password, lsArgs: lsArgs, port: *port, base: base,
+		bind: *bind, password: *password, uiLocale: strings.TrimSpace(*uiLocale), lsArgs: lsArgs, port: *port, base: base,
 	}
 
 	var mirrorOpt *cliMirrorOptions
@@ -1658,7 +1693,7 @@ func serve(ctx context.Context, cfg serveConfig, generation string, mirrorOpt *c
 		lsDone <- cmd.Wait()
 	}()
 
-	lsPort, err := waitForWebUIPort(runCtx, lsPID, lsDone)
+	lsPort, lsScheme, err := waitForWebUIPort(runCtx, lsPID, lsDone)
 	if err != nil {
 		if ctx.Err() != nil { // asked to stop while still starting
 			return false, nil
@@ -1669,7 +1704,7 @@ func serve(ctx context.Context, cfg serveConfig, generation string, mirrorOpt *c
 		return false, fmt.Errorf("language_server startup failed: %w (see %s)", err, cfg.lsLogPath)
 	}
 
-	target, err := url.Parse(fmt.Sprintf("https://127.0.0.1:%d", lsPort))
+	target, err := url.Parse(fmt.Sprintf("%s://127.0.0.1:%d", lsScheme, lsPort))
 	if err != nil {
 		return false, fmt.Errorf("parse upstream url: %w", err)
 	}
@@ -1688,6 +1723,7 @@ func serve(ctx context.Context, cfg serveConfig, generation string, mirrorOpt *c
 	handler := buildProxyHandlerWithOptions(target, csrfToken, sidecarReg.IsAllowed, proxyOptions{
 		base:             cfg.base,
 		cliConversations: mirror != nil,
+		uiLocale:         cfg.uiLocale,
 		generation:       generation,
 		onActivity:       onActivity,
 	})
